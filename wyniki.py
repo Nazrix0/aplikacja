@@ -1,36 +1,41 @@
-import argparse
-import os
-import sys
-import sqlite3
-import numpy as np
-import matplotlib.pyplot as plt
+"""Narzędzie analityczne offline Matplotlib dla plików TXT oraz bazy SQLite (obsługuje sesje i ns)."""
 
-# Wymuszenie ładnego, nowoczesnego stylu dla wykresów
-plt.style.use('ggplot')
+import argparse
+from decimal import Decimal
+import os
+import sqlite3
+import sys
+
+import matplotlib.pyplot as plt
+import numpy as np
+
+plt.style.use("ggplot")
+
 
 def wczytaj_dane(nazwa_pliku):
-    """Wczytuje przeliczone dane z pliku tekstowego."""
+    """Wczytuje przeliczone wartości (w nanosekundach) z pliku tekstowego."""
     wartosci = []
     if not os.path.exists(nazwa_pliku):
         print(f"[Błąd] Plik '{nazwa_pliku}' nie istnieje.")
         return []
-        
+
     try:
-        with open(nazwa_pliku, 'r', encoding='utf-8') as plik:
+        with open(nazwa_pliku, "r", encoding="utf-8") as plik:
             for linia in plik:
                 linia = linia.strip()
                 if linia and not linia.startswith("PRZELICZONA") and not linia.startswith("-"):
                     try:
-                        wartosci.append(float(linia.replace(',', '.')))
-                    except ValueError:
+                        wartosci.append(Decimal(linia.replace(",", ".")))
+                    except Exception:
                         continue
-    except Exception as e:
-        print(f"[Błąd] Nie udało się odczytać pliku '{nazwa_pliku}': {e}")
-        
+    except Exception as exc:
+        print(f"[Błąd] Nie udało się odczytać pliku '{nazwa_pliku}': {exc}")
+
     return wartosci
 
-def wczytaj_z_bazy(sciezka_db, kanal, limit=0):
-    """Wczytuje chronologiczne dane z bazy SQLite dla konkretnego kanału."""
+
+def wczytaj_z_bazy(sciezka_db, kanal, limit=0, session_id=None):
+    """Wczytuje najnowsze (zwracane chronologicznie) pomiary dla kanału z bazy SQLite."""
     wartosci = []
     if not os.path.exists(sciezka_db):
         print(f"[Błąd] Baza danych '{sciezka_db}' nie istnieje.")
@@ -39,154 +44,163 @@ def wczytaj_z_bazy(sciezka_db, kanal, limit=0):
     try:
         conn = sqlite3.connect(sciezka_db)
         cursor = conn.cursor()
-        
-        query = "SELECT parsed_value FROM pomiary WHERE channel = ? ORDER BY timestamp ASC, id ASC"
-        if limit > 0:
-            query += f" LIMIT {limit}"
-            
-        cursor.execute(query, (kanal,))
-        wyniki = cursor.fetchall()
-        
-        for wiersz in wyniki:
+
+        tables = {
+            r[0] for r in cursor.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+
+        if "measurements" in tables:
+            if session_id is None:
+                row = cursor.execute("SELECT id FROM sessions ORDER BY id DESC LIMIT 1").fetchone()
+                session_id = row[0] if row else None
+
+            if session_id is not None:
+                if limit > 0:
+                    query = """
+                        SELECT parsed_value FROM (
+                            SELECT id, parsed_value FROM measurements
+                            WHERE session_id = ? AND channel = ?
+                            ORDER BY id DESC LIMIT ?
+                        ) sub ORDER BY id ASC
+                    """
+                    cursor.execute(query, (session_id, kanal, limit))
+                else:
+                    cursor.execute(
+                        "SELECT parsed_value FROM measurements WHERE session_id = ? AND channel = ? ORDER BY id ASC",
+                        (session_id, kanal),
+                    )
+            else:
+                conn.close()
+                return []
+        elif "pomiary" in tables:
+            if limit > 0:
+                query = """
+                    SELECT parsed_value FROM (
+                        SELECT id, parsed_value FROM pomiary
+                        WHERE channel = ?
+                        ORDER BY id DESC LIMIT ?
+                    ) sub ORDER BY id ASC
+                """
+                cursor.execute(query, (kanal, limit))
+            else:
+                cursor.execute(
+                    "SELECT parsed_value FROM pomiary WHERE channel = ? ORDER BY id ASC",
+                    (kanal,),
+                )
+        else:
+            conn.close()
+            return []
+
+        for wiersz in cursor.fetchall():
             try:
-                # Konwersja tekstu z bazy z powrotem na float dla wykresu
-                wartosci.append(float(wiersz[0]))
-            except (ValueError, TypeError):
+                wartosci.append(Decimal(str(wiersz[0])))
+            except Exception:
                 continue
-                
+
         conn.close()
-    except Exception as e:
-        print(f"[Błąd bazy danych] Nie udało się pobrać danych z bazy: {e}")
-        
+    except Exception as exc:
+        print(f"[Błąd bazy danych] Nie udało się pobrać danych z bazy: {exc}")
+
     return wartosci
 
+
 def formatuj_wykres(ax, tytul, os_y_etykieta):
-    """Funkcja pomocnicza nadająca jednolity wygląd wykresom."""
-    ax.set_title(tytul, fontsize=14, fontweight='bold', pad=15)
-    ax.set_ylabel(os_y_etykieta, fontsize=11, fontweight='bold')
-    ax.grid(True, axis='y', linestyle='--', alpha=0.7, color='gray')
-    ax.spines['top'].set_visible(False)
-    ax.spines['right'].set_visible(False)
+    ax.set_title(tytul, fontsize=13, fontweight="bold", pad=12)
+    ax.set_ylabel(os_y_etykieta, fontsize=11, fontweight="bold")
+    ax.grid(True, linestyle="--", alpha=0.6, color="gray")
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+
 
 def main():
-    # 1. OTOCZKA (Interfejs CLI)
     parser = argparse.ArgumentParser(
-        description="Narzędzie Analityczne TDC - Porównywanie i wizualizacja danych.",
-        epilog="Przykład (Pliki): python wyniki.py -p1 dane_A.txt -p2 dane_B.txt\n"
-               "Przykład (Baza):  python wyniki.py -db baza.db -c1 1 -c2 2 -l 500"
+        description="Narzędzie Analityczne TDC (offline) — Porównywanie i wizualizacja danych [ns].",
+        epilog="Przykład (Pliki): python wyniki.py -p1 plik_ch1.txt -p2 plik_ch2.txt\n"
+               "Przykład (Baza):  python wyniki.py -c1 1 -c2 2 -l 500 [-s ID_SESJI]",
     )
-    
-    # Opcja A: Wczytywanie z plików
-    grupa_pliki = parser.add_argument_group('Źródło: Pliki Tekstowe')
-    grupa_pliki.add_argument('-p1', '--plik1', help="Ścieżka do pierwszego pliku")
-    grupa_pliki.add_argument('-p2', '--plik2', help="Ścieżka do drugiego pliku")
-    
-    # Opcja B: Wczytywanie z bazy danych
-    grupa_baza = parser.add_argument_group('Źródło: Baza Danych (SQLite)')
-    grupa_baza.add_argument('-db', '--baza', default="wyniki_pomiarow/baza_lokalna.db", help="Ścieżka do bazy (domyślnie: wyniki_pomiarow/baza_lokalna.db)")
-    grupa_baza.add_argument('-c1', '--kanal1', type=int, help="Numer kanału A do pobrania z bazy")
-    grupa_baza.add_argument('-c2', '--kanal2', type=int, help="Numer kanału B do pobrania z bazy")
-    grupa_baza.add_argument('-l', '--limit', type=int, default=0, help="Maksymalna ilość próbek do pobrania (0 = bez limitu)")
-    
+
+    grupa_pliki = parser.add_argument_group("Źródło: Pliki Tekstowe")
+    grupa_pliki.add_argument("-p1", "--plik1", help="Ścieżka do pierwszego pliku")
+    grupa_pliki.add_argument("-p2", "--plik2", help="Ścieżka do drugiego pliku")
+
+    grupa_baza = parser.add_argument_group("Źródło: Baza Danych (SQLite)")
+    grupa_baza.add_argument(
+        "-db", "--baza", default="wyniki_pomiarow/baza_lokalna.db", help="Ścieżka do bazy SQLite"
+    )
+    grupa_baza.add_argument("-s", "--sesja", type=int, default=None, help="ID sesji (domyślnie: najnowsza)")
+    grupa_baza.add_argument("-c1", "--kanal1", type=int, help="Numer kanału A")
+    grupa_baza.add_argument("-c2", "--kanal2", type=int, help="Numer kanału B")
+    grupa_baza.add_argument("-l", "--limit", type=int, default=0, help="Liczba ostatnich próbek (0 = wszystkie)")
+    grupa_baza.add_argument(
+        "--okres", type=int, default=1_000_000_000, help="Okres detrendingu w ns (domyślnie 1s = 1000000000 ns)"
+    )
+
     args = parser.parse_args()
 
-    print("=================================================")
-    print("      ANALIZATOR WYNIKÓW TDC (Wizualizacja)      ")
-    print("=================================================")
-
-    dane1, dane2 = [], []
-    etykieta1, etykieta2 = "", ""
-
-    # 2. LOGIKA WYBORU ŹRÓDŁA DANYCH
     if args.plik1 and args.plik2:
-        print(f"[*] Tryb odczytu: PLIKI TEKSTOWE")
-        print(f" -> Plik 1: {args.plik1}")
-        print(f" -> Plik 2: {args.plik2}")
         dane1 = wczytaj_dane(args.plik1)
         dane2 = wczytaj_dane(args.plik2)
         etykieta1 = f"Plik ({os.path.basename(args.plik1)})"
         etykieta2 = f"Plik ({os.path.basename(args.plik2)})"
-
     elif args.kanal1 is not None and args.kanal2 is not None:
-        print(f"[*] Tryb odczytu: BAZA DANYCH SQLITE")
-        print(f" -> Baza: {args.baza}")
-        print(f" -> Pobieranie: Kanał {args.kanal1} vs Kanał {args.kanal2} (Limit: {'Brak' if args.limit == 0 else args.limit})")
-        dane1 = wczytaj_z_bazy(args.baza, args.kanal1, args.limit)
-        dane2 = wczytaj_z_bazy(args.baza, args.kanal2, args.limit)
+        dane1 = wczytaj_z_bazy(args.baza, args.kanal1, args.limit, args.sesja)
+        dane2 = wczytaj_z_bazy(args.baza, args.kanal2, args.limit, args.sesja)
         etykieta1 = f"Baza (Kanał {args.kanal1})"
         etykieta2 = f"Baza (Kanał {args.kanal2})"
-        
     else:
-        print("[Błąd] Użycie skryptu jest niepełne.")
-        print("Musisz podać ALBO dwa pliki (-p1 oraz -p2), ALBO dwa kanały z bazy (-c1 oraz -c2).")
-        print("Użyj 'python wyniki.py -h' aby zobaczyć pomoc.")
+        print("[Błąd] Podaj ALBO dwa pliki (-p1, -p2), ALBO dwa kanały z bazy (-c1, -c2).")
         sys.exit(1)
 
-    # 3. WALIDACJA DANYCH
-    print(f"\n[Status] Wczytano danych:\n -> Zestaw A: {len(dane1)} próbek\n -> Zestaw B: {len(dane2)} próbek")
+    print(f"[Status] Wczytano: Zestaw A = {len(dane1)} próbek, Zestaw B = {len(dane2)} próbek")
     if not dane1 and not dane2:
-        print("\n[Ostrzeżenie] Oba źródła są puste. Wykres nie zostanie wygenerowany.")
+        print("[Ostrzeżenie] Brak danych do wyświetlenia.")
         sys.exit(1)
 
-    # Wyrównanie danych (wypełnienie zerami)
-    liczba_wierszy = max(len(dane1), len(dane2))
-    dane1.extend([0.0] * (liczba_wierszy - len(dane1)))
-    dane2.extend([0.0] * (liczba_wierszy - len(dane2)))
+    n_pairs = min(len(dane1), len(dane2))
+    roznice = [float(dane1[i] - dane2[i]) for i in range(n_pairs)]
 
-    # Obliczenia analityczne
-    roznice = [w1 - w2 for w1, w2 in zip(dane1, dane2)]
-    mnoznik = 1_000_000_000
-    dane1_skorygowane = [w - (i * mnoznik) for i, w in enumerate(dane1, start=1)]
-    dane2_skorygowane = [w - (i * mnoznik) for i, w in enumerate(dane2, start=1)]
+    okres = Decimal(args.okres)
+    base1 = dane1[0] if dane1 else Decimal(0)
+    base2 = dane2[0] if dane2 else Decimal(0)
+    dane1_detrend = [float(w - (base1 + Decimal(i) * okres)) for i, w in enumerate(dane1)]
+    dane2_detrend = [float(w - (base2 + Decimal(i) * okres)) for i, w in enumerate(dane2)]
 
-    # Konfiguracja osi X
-    os_x = np.arange(1, liczba_wierszy + 1)
-    szerokosc = 0.35
+    fig, (ax1, ax2, ax3) = plt.subplots(3, 1, figsize=(15, 13))
+    fig.canvas.manager.set_window_title("Analiza Danych TDC [ns]")
 
-    print("\n[Trwa Generowanie Wykresów...]")
-    fig, (ax1, ax2, ax3) = plt.subplots(3, 1, figsize=(16, 14), sharex=True)
-    fig.canvas.manager.set_window_title('Analiza Danych TDC')
+    x1 = np.arange(1, len(dane1) + 1)
+    x2 = np.arange(1, len(dane2) + 1)
+    x_diff = np.arange(1, n_pairs + 1)
 
-    kolor_p1 = '#1f77b4'
-    kolor_p2 = '#ff7f0e'
-    kolor_p1_korekta = '#673AB7'
-    kolor_p2_korekta = '#00BCD4'
+    # 1. Wartości surowe [ns]
+    ax1.plot(x1, [float(v) for v in dane1], label=etykieta1, color="#1f77b4", marker="." if len(x1) <= 100 else None)
+    ax1.plot(x2, [float(v) for v in dane2], label=etykieta2, color="#ff7f0e", marker="." if len(x2) <= 100 else None)
+    formatuj_wykres(ax1, "1. Zestawienie Wartości Oryginalnych", "Czas [ns]")
+    ax1.legend(loc="upper left")
 
-    # WYKRES 1: WARTOŚCI SUROWE
-    ax1.bar(os_x - szerokosc/2, dane1, szerokosc, label=etykieta1, color=kolor_p1, edgecolor='black', linewidth=0.5)
-    ax1.bar(os_x + szerokosc/2, dane2, szerokosc, label=etykieta2, color=kolor_p2, edgecolor='black', linewidth=0.5)
-    formatuj_wykres(ax1, '1. Zestawienie Wartości Oryginalnych', 'Wartość Czasu [s]')
-    ax1.legend(loc='upper left', frameon=True, shadow=True)
+    # 2. Różnica A - B [ns]
+    if n_pairs > 0:
+        srednia = float(np.mean(roznice))
+        if n_pairs <= 60:
+            kolory = ["#2ca02c" if r >= 0 else "#d62728" for r in roznice]
+            ax2.bar(x_diff, roznice, color=kolory, edgecolor="black", linewidth=0.4)
+        else:
+            ax2.plot(x_diff, roznice, color="#2ca02c", linewidth=1.2)
+        ax2.axhline(srednia, color="#38bdf8", linestyle="--", linewidth=1.4, label=f"Średnia = {srednia:.4f} ns")
+        ax2.legend(loc="upper left")
+    formatuj_wykres(ax2, "2. Różnica (Zestaw A − Zestaw B)", "Różnica [ns]")
 
-    # WYKRES 2: RÓŻNICE
-    kolory_roznicy = ['#2ca02c' if r >= 0 else '#d62728' for r in roznice]
-    slupki = ax2.bar(os_x, roznice, szerokosc * 1.5, color=kolory_roznicy, edgecolor='black', linewidth=0.5)
-    formatuj_wykres(ax2, '2. Różnica Absolutna (Zestaw A - Zestaw B)', 'Różnica')
-    ax2.axhline(0, color='black', linewidth=1.2)
-    
-    if liczba_wierszy <= 30:
-        ax2.bar_label(slupki, fmt='%.2f', padding=5, fontsize=9, rotation=45)
+    # 3. Detrending [ns]
+    ax3.plot(x1, dane1_detrend, label=f"{etykieta1} (detrend)", color="#673AB7")
+    ax3.plot(x2, dane2_detrend, label=f"{etykieta2} (detrend)", color="#00BCD4")
+    ax3.axhline(0, color="black", linewidth=1.0)
+    formatuj_wykres(ax3, f"3. Odchylenie po Detrendingu (okres = {args.okres} ns)", "Odchylenie [ns]")
+    ax3.set_xlabel("Numer próbki", fontsize=11, fontweight="bold")
+    ax3.legend(loc="upper left")
 
-    # WYKRES 3: ODJĘCIE TRENDU
-    ax3.bar(os_x - szerokosc/2, dane1_skorygowane, szerokosc, label='A (Skorygowane)', color=kolor_p1_korekta, edgecolor='black', linewidth=0.5)
-    ax3.bar(os_x + szerokosc/2, dane2_skorygowane, szerokosc, label='B (Skorygowane)', color=kolor_p2_korekta, edgecolor='black', linewidth=0.5)
-    formatuj_wykres(ax3, f'3. Wartości po Detrendingu (- Numer próbki × {mnoznik})', 'Odchylenie')
-    ax3.axhline(0, color='black', linewidth=1.2)
-    ax3.legend(loc='upper left', frameon=True, shadow=True)
-    ax3.set_xlabel('Numer Próbki (Oś Czasu)', fontsize=12, fontweight='bold')
-
-    # DYNAMICZNA OŚ X
-    ax3.set_xticks(os_x)
-    if liczba_wierszy <= 40:
-        ax3.set_xticklabels(os_x, rotation=0, fontsize=10)
-    elif liczba_wierszy <= 100:
-        ax3.set_xticklabels(os_x, rotation=90, fontsize=8)
-    else:
-        ax3.xaxis.set_major_locator(plt.MaxNLocator(integer=True, nbins=30))
-        ax3.tick_params(axis='x', rotation=45)
-
-    plt.tight_layout(pad=3.0)
+    plt.tight_layout(pad=2.5)
     plt.show()
+
 
 if __name__ == "__main__":
     main()

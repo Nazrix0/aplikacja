@@ -1,21 +1,45 @@
 {
-  "serial": {
+  "device": {
+    "mode": "serial",
     "port": "COM14",
     "baudrate": 115200,
-    "timeout": 1.0
+    "timeout": 1.0,
+    "command_delay": 0.05,
+    "data_cnt_command": "dataCnt"
   },
   "measurement": {
-    "channels": [1, 2],
-    "threshold": 1.5,
-    "edge": "r",
-    "read_interval": 0.05
+    "available_channels": [1, 2, 3, 4, 5, 6],
+    "active_channels": [1, 2],
+    "thresholds": {
+      "1": 0.8,
+      "2": 0.8,
+      "3": 0.8,
+      "4": 0.8,
+      "5": 0.8,
+      "6": 0.8
+    },
+    "edges": {
+      "1": "r",
+      "2": "r",
+      "3": "r",
+      "4": "r",
+      "5": "r",
+      "6": "r"
+    },
+    "ref_clk": "int",
+    "mode": "TI",
+    "read_interval": 0.05,
+    "detrend_period_ns": 1000000000
   },
   "storage": {
-    "output_dir": "wyniki_pomiarow"
+    "output_dir": "wyniki_pomiarow",
+    "db_filename": "baza_lokalna.db",
+    "save_txt_files": true
   },
   "api": {
     "host": "0.0.0.0",
     "port": 5000,
-    "debug": false
+    "debug": false,
+    "secret_key": "tdc-local-secret-change-me"
   }
 }

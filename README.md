@@ -1,119 +1,162 @@
-# ⏱️ Projekt TDC - Hybrydowy System Pomiarowy
+# ⏱️ System Sterowania TDC — PIK Time Systems TIA-V110
 
-![Python](https://img.shields.io/badge/Python-3.x-blue?style=flat-square&logo=python&logoColor=white)
-![Flask](https://img.shields.io/badge/Flask-API-lightgrey?style=flat-square&logo=flask)
-![SQLite](https://img.shields.io/badge/SQLite-Database-003B57?style=flat-square&logo=sqlite&logoColor=white)
+Aplikacja sprzętowa do sterowania konwerterem czasu **TIA-V110** po porcie szeregowym (Serial/USB) z trzema spójnymi sposobami obsługi opartymi o **jeden wspólny backend sprzętowy**:
 
-Zaawansowana aplikacja służąca jako pomost między fizycznym urządzeniem pomiarowym (Time-to-Digital Converter, np. **TIA-V110**) a zdalną aplikacją webową. 
-
-System działa jako **hybrydowy lokalny agent**:
-- 🔌 Steruje sprzętem za pomocą interfejsu szeregowego.
-- 💾 Zapisuje dane offline z wykorzystaniem najwyższej precyzji matematycznej (typ `Decimal`).
-- 🌐 Udostępnia lokalne API (Flask) do komunikacji z zewnętrznym serwerem przez bezpieczny tunel VPN.
+1. **Lokalnie / przez SSH (`cli.py`)** — interaktywne menu w terminalu oraz jednolinijkowe komendy CLI.
+2. **Przez stronę WWW (`http://<adres>:5000`)** — panel sterowania i interaktywne wykresy działające **w 100% offline** (bez zewnętrznych bibliotek CDN).
+3. **Przez zewnętrzne API (HTTP/JSON po VPN)** — pełny zestaw endpointów REST z uwierzytelnianiem tokenem Bearer lub HTTP Basic Auth.
 
 ---
 
-## 🛠️ Instalacja
+## 🛠️ Instalacja (Online, Offline oraz Usługa Systemowa)
 
-Projekt wykorzystuje wirtualne środowisko Python (`venv`), aby zachować izolację od systemowych bibliotek.
+### Windows
+- **Z internetem:** uruchom `install.bat` (wykrywa `py -3` / `python`, tworzy `venv`, instaluje pakiety, tworzy foldery użytkowników, uruchamia weryfikację `pytest` i opcjonalnie konfiguruje autostart w Harmonogramie Zadań).
+- **W 100% OFFLINE (bez internetu):**
+  1. Na komputerze z internetem uruchom `prepare_offline.bat` — pobierze wszystkie pakiety do katalogu `wheels\`.
+  2. Skopiuj cały folder projektu (z `wheels\`) na maszynę docelową i uruchom `install.bat` — automatycznie wykryje `wheels\` i zainstaluje pakiety bez dostępu do sieci.
 
-### 🪟 System Windows
-1. Upewnij się, że masz zainstalowanego Pythona 3 z dodaną zmienną `PATH`.
-2. Kliknij dwukrotnie plik `install.bat` lub uruchom go z terminala.
-3. Skrypt automatycznie utworzy środowisko i zainstaluje potrzebne pakiety z `requirements.txt`.
-
-### 🐧 System Linux (Ubuntu / Debian)
-1. Otwórz terminal w głównym katalogu projektu.
-2. Nadaj uprawnienia do wykonania skryptu instalacyjnego:
-   ```bash
-   chmod +x install.sh
-   ```
-3. Uruchom skrypt:
-   ```bash
-   ./install.sh
-   ```
-
-> ⚠️ **WAŻNE (Linux):** Skrypt może poprosić o uprawnienia `sudo`, aby doinstalować pakiet `python3-venv` oraz dodać bieżącego użytkownika do grupy `dialout` (niezbędne do komunikacji przez port szeregowy). **Po pierwszej instalacji uruchom ponownie komputer**, aby uprawnienia sprzętowe zaczęły działać!
+### Linux (Ubuntu / Debian / Fedora / Arch)
+```bash
+chmod +x install.sh
+./install.sh
+```
+- Instalator automatycznie:
+  - sprawdza Pythona 3.8+ i `venv` (oraz dodaje użytkownika do grupy `dialout`/`uucp`),
+  - instaluje pakiety z internetu **albo w 100% offline** jeśli istnieje folder `wheels/` (przygotowany wcześniej przez `./prepare_offline.sh`),
+  - dostosowuje domyślny port z `COM14` na wykryty port USB / `auto` oraz zakłada foldery użytkowników,
+  - uruchamia pełną **weryfikację po instalacji (`pytest`)**,
+  - **wykrywa `systemd`** i proponuje automatyczną instalację oraz włączenie usługi `tdc-server.service` (można też wywołać wprost `./install.sh --service` albo później `./install_service.sh`).
 
 ---
 
-## 🚀 Instrukcja Obsługi
+## 🚀 Uruchomienie (bez ręcznego `activate`)
 
-Zanim zaczniesz pracę, **zawsze aktywuj środowisko wirtualne**:
-- **Windows:** `venv\Scripts\activate`
-- **Linux:** `source venv/bin/activate`
+### Skrypty startowe
+- **Windows:**
+  - `start.bat` — uruchamia serwer sprzętowy (`server.py`)
+  - `start.bat --mock` — uruchamia serwer w trybie symulatora bez sprzętu
+  - `cli.bat` — uruchamia menu / komendy CLI (np. `cli.bat -u operator1 -p tdc-password-1 status`)
+- **Linux:**
+  - `./start.sh` / `./start.sh --mock`
+  - `./cli.sh` (np. `./cli.sh -u operator1 -p tdc-password-1 status`)
+  - Usługa w tle: `sudo systemctl status tdc-server` / `sudo journalctl -u tdc-server -f`
 
-### Krok 1: Konfiguracja Peryferiów ⚙️
-Uruchom kreator konfiguracji, aby dopasować ustawienia sprzętowe i pomiarowe:
+*(Oczywiście nadal można też aktywować `venv` ręcznie i uruchamiać `python server.py` / `python cli.py`).*
 
+---
+
+## 👤 Konta użytkowników
+
+Konta (3 użytkowników z pełnymi uprawnieniami) są zdefiniowane w osobnym pliku **`users.py`**.
+- Każdy użytkownik zapisuje swoje pliki pomiarowe (TXT) we własnym podkatalogu `wyniki_pomiarow/<folder>/`.
+- Wszyscy zalogowani użytkownicy widzą wszystkie sesje pomiarowe w bazie SQLite, widzą kto aktualnie wykonuje pomiar i mogą go zatrzymać.
+
+Domyślne konta w `users.py` (zmień hasła przed wdrożeniem):
+- `operator1` / `tdc-password-1`
+- `operator2` / `tdc-password-2`
+- `operator3` / `tdc-password-3`
+
+---
+
+## 🚀 Uruchomienie
+
+Aktywuj środowisko:
+- Windows: `venv\Scripts\activate`
+- Linux: `source venv/bin/activate`
+
+### 1. Uruchomienie backendu sprzętowego (jedyny proces otwierający port Serial)
 ```bash
-python 4_edycja_peryfari.py
+python server.py
+```
+Uruchomienie w trybie **symulatora TIA-V110** (do testów bez fizycznie podłączonego urządzenia):
+```bash
+python server.py --mock
 ```
 
-> **Uwaga na porty:** 
-> - **Windows:** zazwyczaj `COM3`, `COM11` itp.
-> - **Linux:** najczęściej `/dev/ttyUSB0` lub `/dev/ttyACM0`.
-> 
-> *Wskazówka: Jeśli nie chcesz zmieniać danej opcji w kreatorze, po prostu wciśnij klawisz `ENTER`.*
+### 2. Sterowanie przez stronę WWW (100% offline)
+Otwórz w przeglądarce: `http://<IP_komputera>:5000` (lub `http://127.0.0.1:5000`) i zaloguj się kontem z `users.py`.
 
-### Krok 2: Uruchomienie Pomiaru (Stoper) ⏱️
-Uruchamia główną pętlę komunikującą się ze sprzętem. Loguje dane strumieniowo do plików TXT, bazy SQLite oraz bufora pamięci RAM (dla lokalnego API).
+Panel umożliwia:
+- wybór trybu (Serial / Mock), portu COM/ttyUSB, baudrate oraz aktywnych kanałów (domyślnie dostępne 1–6, aktywne `[1, 2]`),
+- ustawianie i odczyt progów (`setThresh` / `getThresh`) oraz zboczy (`edge r/f`) osobno dla każdego kanału,
+- kalibrację (`calib`), zegar referencyjny (`setRefClk int/ext`), tryb `measModeTI`, konfigurację IP (`getIP` / `setIP`), konsolę surowych komend (`help`, `tiRd`, `dataCnt`, itd.),
+- start / stop pomiaru (z blokadą i wyszarzeniem przycisków konfiguracyjnych podczas trwającego pomiaru),
+- interaktywne wykresy offline (pary różnic **A − B** z linią średniej i `Odejmij średnią`, pojedyncze kanały + detrending, zoom prostokątem i kółkiem myszy, dokładny tooltip w nanosekundach `ns`),
+- przegląd historii sesji wszystkich użytkowników i eksport do CSV.
 
+### 3. Sterowanie z terminala / przez SSH (`cli.py`)
+Tryb interaktywnego menu:
 ```bash
-python 2_stoper.py
+python cli.py
+```
+Przykłady komend jednolinijkowych (dane logowania można przekazać flagami `-u/-p` albo zmiennymi `TDC_USER`, `TDC_PASS`, `TDC_URL`):
+```bash
+python cli.py -u operator1 -p tdc-password-1 status
+python cli.py -u operator1 -p tdc-password-1 channels 1 2
+python cli.py -u operator1 -p tdc-password-1 threshold 1 0.8
+python cli.py -u operator1 -p tdc-password-1 edge 1 r
+python cli.py -u operator1 -p tdc-password-1 refclk int
+python cli.py -u operator1 -p tdc-password-1 calib
+python cli.py -u operator1 -p tdc-password-1 start --limit 100 --name "test_1pps" --watch
+python cli.py -u operator1 -p tdc-password-1 stop
+python cli.py -u operator1 -p tdc-password-1 sessions
+python cli.py -u operator1 -p tdc-password-1 export 1 -o sesja1.csv
 ```
 
-**Działanie programu:**
-1. Po uruchomieniu, program nawiąże połączenie ze skonfigurowanym portem i zapyta o pożądaną liczbę próbek.
-2. Wpisz `0`, aby mierzyć w nieskończoność (aż do ręcznego zatrzymania).
-3. Pomiary zapisywane są w czasie rzeczywistym (na ekranie widać licznik zapisanych próbek oraz bieżący czas).
-4. Aby bezpiecznie zatrzymać stoper i zamknąć połączenie, wciśnij skrót **`Ctrl+C`**.
-
-### Krok 3: Analiza i Wykresy (wyniki.py) 📊
-Skrypt analityczny automatycznie wykrywa uszkodzone wartości, inteligentnie formatuje oś czasu i generuje interaktywne wykresy Matplotlib. Posiada dwa tryby działania:
-
-#### Tryb A: Analiza z plików tekstowych
-Wymaga podania ścieżek do dwóch konkretnych plików z zapisanymi pomiarami.
+### 4. Zewnętrzne API (przykłady `curl`)
+Logowanie i pobranie tokenu Bearer (lub użycie `-u user:pass` z HTTP Basic Auth):
 ```bash
-python wyniki.py -p1 wyniki_pomiarow/pomiar_przeliczone_A.txt -p2 wyniki_pomiarow/pomiar_przeliczone_B.txt
+curl -X POST http://127.0.0.1:5000/api/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"username":"operator1","password":"tdc-password-1"}'
+
+curl -u operator1:tdc-password-1 http://127.0.0.1:5000/api/status
+curl -u operator1:tdc-password-1 -X POST http://127.0.0.1:5000/api/device/measurement/start \
+  -H "Content-Type: application/json" -d '{"limit": 50, "name": "api_run"}'
+curl -u operator1:tdc-password-1 "http://127.0.0.1:5000/api/data/difference?input1=1&input2=2&subtract_mean=1"
 ```
 
-#### Tryb B: Analiza bezpośrednio z bazy SQLite
-Automatycznie pobiera i zestawia ze sobą chronologiczne pomiary z wybranych kanałów wejściowych.
+### 5. Offline analiza w Matplotlib (`wyniki.py`)
 ```bash
 python wyniki.py -c1 1 -c2 2 -l 500
-```
-*(Powyższa komenda pobierze z bazy danych maksymalnie 500 ostatnich pomiarów dla kanału 1 oraz 2 i wygeneruje ich porównanie).*
-
-**Dostępne parametry CLI:**
-| Parametr | Opis |
-| --- | --- |
-| `-p1`, `-p2` | Ścieżki do plików wejściowych (wymagane w Trybie A). |
-| `-c1`, `-c2` | Numery kanałów do porównania z bazy danych (wymagane w Trybie B). |
-| `-db` | *(Opcjonalnie)* Ścieżka do bazy. Domyślnie: `wyniki_pomiarow/baza_lokalna.db`. |
-| `-l`, `--limit`| Maksymalna liczba wczytywanych próbek (wartość `0` = wszystkie dane). |
-
-### Krok 4: Uruchomienie lokalnego API 🌐
-Aby udostępnić bieżące odczyty ze stopera do zewnętrznego serwera przez dedykowaną sieć VPN, uruchom lokalną aplikację webową (Flask):
-
-```bash
-python 3_uruchom_api.py
+python wyniki.py -p1 wyniki_pomiarow/operator1/plik_ch1.txt -p2 wyniki_pomiarow/operator1/plik_ch2.txt
 ```
 
 ---
 
-## 📂 Struktura Projektu
+## 🧪 Testy automatyczne
+
+```bash
+pytest -v
+```
+
+---
+
+## 📂 Struktura projektu
 
 ```text
 .
-├── api/                        # Aplikacja Flask udostępniająca lokalne endpointy
-├── core/                       
-│   ├── device.py               # Niskopoziomowa, bezpieczna obsługa portu szeregowego
-│   ├── logger.py               # System logowania (TXT, SQLite, RAM bufor)
-│   └── stoper.py               # Parser Hex z precyzją zmiennoprzecinkową (Decimal)
-├── 2_stoper.py                 # Główny skrypt pomiarowy CLI
-├── 3_uruchom_api.py            # Skrypt startowy serwera API
-├── 4_edycja_peryfari.py        # Interaktywny konfigurator sprzętowy
-├── config.json                 # Plik przechowujący parametry konfiguracyjne
-└── wyniki.py                   # Interfejs analityczno-wizualny Matplotlib (CLI)
+├── config.json              # Konfiguracja portu Serial, 6 kanałów (aktywne [1,2]), progów, zboczy, serwera
+├── users.py                 # Osobny plik z 3 kontami użytkowników i ich folderami na pomiary
+├── server.py                # Główny backend sprzętowy (Serial/Mock + REST API + strona WWW)
+├── cli.py                   # Klient CLI pod terminal i SSH
+├── wyniki.py                # Skrypt analityczny Matplotlib offline (ns)
+├── core/
+│   ├── config.py            # Thread-safe menedżer config.json
+│   ├── command_patterns.py  # Wzorce odpowiedzi komend TIA-V110
+│   ├── device.py            # Obsługa portu szeregowego SerialTDCDevice (RLock, pełny zestaw komend)
+│   ├── simulator.py         # Symulator TIA-V110 do pracy i testów bez sprzętu
+│   ├── parser.py            # Parser ramek HEX (Decimal ns, overflow 42-bit, pary A-B, detrending)
+│   ├── storage.py           # SQLite (WAL, sesje) + pliki TXT per użytkownik + eksport CSV
+│   ├── controller.py        # Centralny kontroler stanu i wątek pomiarowy z blokadami
+│   └── auth.py              # Uwierzytelnianie (sesje WWW, Bearer token, HTTP Basic)
+├── api/
+│   ├── app.py               # Fabryka aplikacji Flask
+│   ├── routes_auth.py       # Logowanie / wylogowanie
+│   ├── routes_device.py     # Endpointy sterowania TIA-V110
+│   ├── routes_data.py       # Sesje, dane kanałów, różnice par, eksport CSV
+│   ├── templates/           # login.html, index.html (100% offline)
+│   └── static/              # style.css, chart.js (Canvas offline), app.js
+└── tests/                   # Testy jednostkowe i integracyjne (pytest)
 ```

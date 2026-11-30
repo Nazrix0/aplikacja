@@ -3,153 +3,212 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>TDC - Dashboard Pomiarowy</title>
-    <style>
-        :root {
-            --bg-color: #0f172a;
-            --panel-bg: #1e293b;
-            --text-main: #f8fafc;
-            --text-muted: #94a3b8;
-            --accent: #38bdf8;
-            --border: #334155;
-        }
-        body {
-            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
-            background-color: var(--bg-color);
-            color: var(--text-main);
-            margin: 0;
-            padding: 20px;
-        }
-        .header {
-            text-align: center;
-            margin-bottom: 30px;
-            padding-bottom: 10px;
-            border-bottom: 2px solid var(--border);
-        }
-        .header h1 { margin: 0; color: var(--accent); }
-        .header p { margin: 5px 0 0 0; color: var(--text-muted); }
-        
-        .dashboard {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
-            gap: 20px;
-            max-width: 1200px;
-            margin: 0 auto;
-        }
-        .card {
-            background-color: var(--panel-bg);
-            border-radius: 10px;
-            padding: 20px;
-            border: 1px solid var(--border);
-            box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.5);
-        }
-        .card-title {
-            font-size: 1.2rem;
-            font-weight: bold;
-            margin-bottom: 15px;
-            color: var(--text-muted);
-            border-bottom: 1px solid var(--border);
-            padding-bottom: 5px;
-        }
-        .latest-value {
-            font-size: 2rem;
-            font-weight: bold;
-            color: var(--accent);
-            text-align: center;
-            margin: 20px 0;
-        }
-        .data-table {
-            width: 100%;
-            border-collapse: collapse;
-            font-size: 0.9rem;
-        }
-        .data-table th, .data-table td {
-            padding: 8px;
-            text-align: left;
-            border-bottom: 1px solid var(--border);
-        }
-        .data-table th { color: var(--text-muted); }
-        .pulse {
-            display: inline-block;
-            width: 10px;
-            height: 10px;
-            background-color: #22c55e;
-            border-radius: 50%;
-            margin-right: 8px;
-            animation: blink 2s infinite;
-        }
-        @keyframes blink { 0% {opacity: 1;} 50% {opacity: 0.3;} 100% {opacity: 1;} }
-    </style>
+    <title>Panel Sterowania TDC — TIA-V110</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 </head>
 <body>
-
-    <div class="header">
-        <h1><span class="pulse"></span> System Monitoringu TDC</h1>
-        <p>Lokalny podgląd danych na żywo (Offline Dashboard)</p>
-    </div>
-
-    <div class="dashboard">
-        <!-- Generowanie kart dla każdego kanału na podstawie konfiguracji Flaska -->
-        {% for ch in channels %}
-        <div class="card">
-            <div class="card-title">KANAŁ WEJŚCIOWY {{ ch }}</div>
-            <div class="latest-value" id="latest-val-{{ ch }}">Brak danych...</div>
-            
-            <table class="data-table">
-                <thead>
-                    <tr>
-                        <th>Czas rejestracji</th>
-                        <th>Wartość przeliczona [s]</th>
-                    </tr>
-                </thead>
-                <tbody id="table-body-{{ ch }}">
-                    <!-- Dane wypełniane przez JavaScript -->
-                </tbody>
-            </table>
+    <header class="topbar">
+        <div class="brand">
+            <span class="dot" id="status-dot"></span>
+            <span>TDC Control — TIA-V110</span>
         </div>
-        {% endfor %}
-    </div>
 
-    <script>
-        // Pobieramy kanały przekazane z backendu
-        const channels = {{ channels | tojson }};
-        
-        async function fetchData() {
-            for (let ch of channels) {
-                try {
-                    const response = await fetch(`/api/dane/${ch}`);
-                    const json = await response.json();
-                    
-                    if (json.dane && json.dane.length > 0) {
-                        // Aktualizacja głównego licznika (najnowszy wynik jest pierwszy na liście)
-                        const latest = json.dane[0];
-                        document.getElementById(`latest-val-${ch}`).innerText = latest.wartosc.toFixed(6);
-                        
-                        // Aktualizacja tabeli z historią
-                        const tbody = document.getElementById(`table-body-${ch}`);
-                        tbody.innerHTML = '';
-                        
-                        // Pokazujemy 5 ostatnich odczytów
-                        json.dane.slice(0, 5).forEach(row => {
-                            // Formatowanie czasu z ISO na bardziej czytelny
-                            const timeStr = new Date(row.timestamp).toLocaleTimeString();
-                            
-                            const tr = document.createElement('tr');
-                            tr.innerHTML = `<td>${timeStr}</td><td>${row.wartosc.toFixed(6)}</td>`;
-                            tbody.appendChild(tr);
-                        });
-                    }
-                } catch (error) {
-                    console.error(`Błąd pobierania danych dla kanału ${ch}:`, error);
-                }
-            }
-        }
+        <div class="status-pills">
+            <span class="pill" id="pill-conn">ŁADOWANIE...</span>
+            <span class="pill" id="pill-meas">...</span>
+        </div>
 
-        // Uruchomienie pętli odświeżającej dane co 1 sekundę (1000 ms)
-        setInterval(fetchData, 1000);
-        
-        // Pierwsze pobranie natychmiast po załadowaniu strony
-        window.onload = fetchData;
-    </script>
+        <div class="user-area">
+            <span>Zalogowany: <strong>{{ user.display_name }}</strong> ({{ user.username }})</span>
+            <form method="post" action="{{ url_for('auth.logout_web') }}" style="margin:0;">
+                <button type="submit" class="sm">Wyloguj</button>
+            </form>
+        </div>
+    </header>
+
+    <main class="container">
+        <!-- Baner aktywnego pomiaru (widoczny dla wszystkich, każdy może zatrzymać) -->
+        <div class="banner" id="active-banner">
+            <span id="banner-text">Trwa pomiar...</span>
+            <button class="danger sm" onclick="stopMeasurement()">Zatrzymaj pomiar</button>
+        </div>
+
+        <!-- Podgląd na żywo aktywnych kanałów -->
+        <section class="card">
+            <h2>Bieżące odczyty na żywo (nanosekundy)</h2>
+            <div class="ch-live-grid" id="live-cards"></div>
+        </section>
+
+        <!-- Sterowanie pomiarem i komendami urządzenia -->
+        <div class="grid-2">
+            <section class="card">
+                <h2>Sterowanie Pomiarem</h2>
+                <div class="row">
+                    <label for="meas-name">Nazwa sesji:</label>
+                    <input type="text" id="meas-name" class="lock-on-measure" placeholder="np. test_1pps" style="width:170px;">
+                    <label for="meas-limit">Limit próbek (0 = ∞):</label>
+                    <input type="number" id="meas-limit" class="lock-on-measure" value="0" min="0" style="width:95px;">
+                </div>
+                <div class="row">
+                    <button id="btn-start" class="success" onclick="startMeasurement()">▶ Start pomiaru</button>
+                    <button id="btn-stop" class="danger" onclick="stopMeasurement()" disabled>■ Stop pomiaru</button>
+                    <button class="lock-on-measure primary" onclick="configureAll()">Konfiguruj wszystko</button>
+                </div>
+                <div class="row">
+                    <button class="lock-on-measure" onclick="calibrateDevice()">Kalibracja (calib)</button>
+                    <button class="lock-on-measure" onclick="setMeasModeTI()">Tryb TI (measModeTI)</button>
+                    <label for="cfg-refclk">Zegar Ref:</label>
+                    <select id="cfg-refclk" class="lock-on-measure">
+                        <option value="int">Wewnętrzny (int)</option>
+                        <option value="ext">Zewnętrzny (ext)</option>
+                    </select>
+                    <button class="sm lock-on-measure" onclick="setRefClk()">Ustaw zegar</button>
+                </div>
+            </section>
+
+            <section class="card">
+                <h2>Połączenie Serial / Tryb Pracy</h2>
+                <div class="row">
+                    <label for="cfg-mode">Tryb:</label>
+                    <select id="cfg-mode" class="lock-on-measure">
+                        <option value="serial">Sprzęt (Serial)</option>
+                        <option value="mock">Symulator (Mock)</option>
+                    </select>
+                    <label for="cfg-port">Port:</label>
+                    <input type="text" id="cfg-port" class="lock-on-measure" style="width:110px;">
+                    <select id="port-suggestions" class="lock-on-measure" style="max-width:170px;">
+                        <option value="">-- Wykryte porty --</option>
+                    </select>
+                    <button class="sm lock-on-measure" onclick="scanPorts()">Skanuj</button>
+                </div>
+                <div class="row">
+                    <label for="cfg-baud">Baudrate:</label>
+                    <input type="number" id="cfg-baud" class="lock-on-measure" style="width:100px;">
+                    <label for="cfg-interval">Interwał [s]:</label>
+                    <input type="number" step="0.01" id="cfg-interval" class="lock-on-measure" style="width:80px;">
+                    <button class="primary sm lock-on-measure" onclick="saveDeviceConfig()">Zapisz ustawienia</button>
+                    <button class="sm lock-on-measure" onclick="connectDevice()">Połącz</button>
+                    <button class="sm lock-on-measure" onclick="disconnectDevice()">Rozłącz</button>
+                </div>
+            </section>
+        </div>
+
+        <!-- Kanały wejściowe 1-6 (progi, zbocza, włączanie/wyłączanie) -->
+        <section class="card">
+            <h2>
+                <span>Kanały Wejściowe (1–6): Aktywność, Progi i Zbocza</span>
+                <span style="display:flex;gap:8px;">
+                    <button class="sm lock-on-measure" onclick="refreshThresholds()">Odczytaj progi (getThresh)</button>
+                    <button class="sm primary lock-on-measure" onclick="saveDeviceConfig()">Zapisz aktywne kanały</button>
+                </span>
+            </h2>
+            <div class="channels-grid" id="channels-grid"></div>
+        </section>
+
+        <!-- Interaktywne wykresy offline -->
+        <section class="card" id="charts-card">
+            <h2>
+                <span>Interaktywne Wykresy (Offline, ns)</span>
+                <span style="font-size:0.78rem;color:var(--muted);font-weight:400;">Przeciągnij myszą aby przybliżyć • Kółko = zoom • Podwójne kliknięcie = reset</span>
+            </h2>
+
+            <div class="row">
+                <div class="tabs" style="margin:0;">
+                    <button id="tab-diff" class="tab-btn active" onclick="switchChartTab('diff')">Pary różnic (A − B)</button>
+                    <button id="tab-channel" class="tab-btn" onclick="switchChartTab('channel')">Pojedyncze kanały / Detrending</button>
+                </div>
+
+                <label for="chart-session">Sesja:</label>
+                <select id="chart-session" onchange="plotChart(true)" style="max-width:300px;"></select>
+
+                <label for="chart-limit">Próbek:</label>
+                <select id="chart-limit" onchange="plotChart(true)">
+                    <option value="100">100</option>
+                    <option value="500" selected>500</option>
+                    <option value="2000">2000</option>
+                    <option value="0">Wszystkie</option>
+                </select>
+
+                <button class="primary sm" onclick="plotChart(false)">Rysuj (Plot)</button>
+                <button id="btn-auto-update" class="sm" onclick="toggleAutoUpdate()">Start Auto-odświeżanie</button>
+                <button class="sm" onclick="state.chart.resetZoom()">Reset Zoom</button>
+            </div>
+
+            <div id="diff-controls" class="row">
+                <div id="pairs-list" class="row" style="margin:0;"></div>
+                <button class="sm" onclick="addPair()">+ Dodaj parę</button>
+            </div>
+
+            <div id="channel-controls" class="row" style="display:none;">
+                <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;color:var(--text);">
+                    <input type="checkbox" id="chk-detrend" onchange="plotChart(true)">
+                    Usuń trend okresowy (Detrending − n × 1 s)
+                </label>
+            </div>
+
+            <div class="stats-bar" id="stats-bar"></div>
+
+            <div class="chart-wrapper">
+                <canvas id="tdc-chart"></canvas>
+                <div class="chart-tooltip" id="chart-tooltip"></div>
+            </div>
+            <div class="chart-legend" id="chart-legend"></div>
+        </section>
+
+        <!-- Sieć IP urządzenia + konsola komend -->
+        <section class="card">
+            <h2>Komendy Zaawansowane TIA-V110 (IP / Konsola)</h2>
+            <div class="row">
+                <button class="sm lock-on-measure" onclick="fetchIp()">Pobierz IP (getIP)</button>
+                <select id="ip-mode" class="lock-on-measure" onchange="toggleIpFields()">
+                    <option value="DHCP">DHCP</option>
+                    <option value="Static">Static</option>
+                </select>
+                <div id="ip-static-fields" class="row" style="display:none;margin:0;">
+                    <input type="text" id="ip-addr" class="lock-on-measure" placeholder="IP" style="width:115px;">
+                    <input type="text" id="ip-mask" class="lock-on-measure" placeholder="Maska" style="width:115px;">
+                    <input type="text" id="ip-gw" class="lock-on-measure" placeholder="Brama" style="width:115px;">
+                    <input type="text" id="ip-dns" class="lock-on-measure" placeholder="DNS" style="width:115px;">
+                </div>
+                <button class="sm lock-on-measure" onclick="setIpConfig()">Ustaw IP</button>
+                <button class="sm lock-on-measure" onclick="showDeviceHelp()">Pomoc (help)</button>
+            </div>
+            <div class="row">
+                <input type="text" id="raw-cmd" class="lock-on-measure" placeholder="Surowa komenda TIA-V110 (np. getRefClk, tiRd, dataCnt)" style="flex:1;min-width:240px;">
+                <button class="sm lock-on-measure" onclick="sendRawCommand()">Wyślij komendę</button>
+            </div>
+            <pre class="console-out" id="console-out">Gotowy na komendy diagnostyczne...</pre>
+        </section>
+
+        <!-- Historia wszystkich sesji pomiarowych -->
+        <section class="card">
+            <h2>
+                <span>Historia Sesji Pomiarowych (Wszyscy Użytkownicy)</span>
+                <button class="sm" onclick="refreshSessions()">Odśwież listę</button>
+            </h2>
+            <div class="table-wrap">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>ID</th>
+                            <th>Nazwa</th>
+                            <th>Użytkownik (folder)</th>
+                            <th>Kanały</th>
+                            <th>Próbki</th>
+                            <th>Status</th>
+                            <th>Start</th>
+                            <th>Akcje</th>
+                        </tr>
+                    </thead>
+                    <tbody id="sessions-tbody"></tbody>
+                </table>
+            </div>
+        </section>
+    </main>
+
+    <div class="toast" id="toast"></div>
+
+    <script src="{{ url_for('static', filename='chart.js') }}"></script>
+    <script src="{{ url_for('static', filename='app.js') }}"></script>
 </body>
 </html>

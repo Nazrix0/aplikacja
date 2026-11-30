@@ -1,68 +1,163 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
 
-echo "=========================================="
-echo "   INSTALATOR ŚRODOWISKA - PROJEKT TDC"
-echo "         (Ubuntu / Debian)"
-echo "=========================================="
+# Przejdź zawsze do katalogu projektu
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
+
+OFFLINE_MODE=0
+AUTO_SERVICE=0
+NO_PROMPT=0
+
+for arg in "$@"; do
+    case "$arg" in
+        --offline) OFFLINE_MODE=1 ;;
+        --service) AUTO_SERVICE=1 ;;
+        --yes|-y) NO_PROMPT=1 ;;
+    esac
+done
+
+echo "=================================================="
+echo "    INSTALATOR ŚRODOWISKA - SYSTEM TDC (Linux)"
+echo "=================================================="
 echo ""
 
-# Zatrzymanie skryptu w przypadku krytycznego błędu
-set -e
-
-# 1. Sprawdzenie i instalacja pakietów systemowych
-echo "[1/5] Sprawdzanie pakietów systemowych (Python3, venv)..."
-if ! command -v python3 &> /dev/null; then
-    echo "Python3 nie jest zainstalowany. Próbuję zainstalować..."
-    sudo apt-get update
-    sudo apt-get install -y python3
+# Automatyczne wykrycie paczki offline (folder wheels/ z plikami .whl)
+if [ -d "wheels" ] && ls wheels/*.whl >/dev/null 2>&1; then
+    OFFLINE_MODE=1
 fi
 
-# Ubuntu i Debian wymagają osobnego pakietu do obsługi venv
-if ! dpkg -l | grep -q python3-venv; then
-    echo "Pakiet python3-venv nie jest zainstalowany. Próbuję zainstalować..."
-    sudo apt-get update
-    sudo apt-get install -y python3-venv
+# 1. Sprawdzenie Pythona (>= 3.8) i modułu venv
+echo "[1/6] Sprawdzanie Pythona 3 i modułu venv..."
+if ! command -v python3 >/dev/null 2>&1; then
+    if [ "$OFFLINE_MODE" -eq 1 ]; then
+        echo "[BŁĄD] Brak python3 w systemie, a instalacja działa w trybie OFFLINE."
+        exit 1
+    fi
+    echo "    Instalowanie python3..."
+    if command -v apt-get >/dev/null 2>&1; then
+        sudo apt-get update && sudo apt-get install -y python3 python3-venv python3-pip
+    elif command -v dnf >/dev/null 2>&1; then
+        sudo dnf install -y python3 python3-pip
+    elif command -v pacman >/dev/null 2>&1; then
+        sudo pacman -Sy --noconfirm python python-pip
+    else
+        echo "[BŁĄD] Nieznany menedżer pakietów — zainstaluj python3 ręcznie."
+        exit 1
+    fi
 fi
 
-# 2. Uprawnienia do komunikacji sprzętowej
-echo "[2/5] Konfiguracja uprawnień do portu szeregowego (dialout)..."
-if ! groups $USER | grep -q "\bdialout\b"; then
-    echo "Dodawanie użytkownika $USER do grupy dialout (wymagane sudo)..."
-    sudo usermod -aG dialout $USER
-    echo "-> UWAGA: Aby uprawnienia sprzętowe zadziałały, po instalacji konieczne będzie ponowne zalogowanie do systemu lub restart komputera!"
-else
-    echo "Użytkownik $USER ma już odpowiednie uprawnienia sprzętowe."
+if ! python3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 8) else 1)"; then
+    echo "[BŁĄD] Wymagany jest Python 3.8 lub nowszy. Wykryto: $(python3 --version)"
+    exit 1
+fi
+echo "    Wykryto: $(python3 --version)"
+
+if ! python3 -m venv --help >/dev/null 2>&1 || ! python3 -c "import ensurepip" >/dev/null 2>&1; then
+    if [ "$OFFLINE_MODE" -eq 1 ]; then
+        echo "[BŁĄD] Brak modułu python3-venv / ensurepip, a instalacja działa w trybie OFFLINE."
+        exit 1
+    fi
+    if command -v apt-get >/dev/null 2>&1; then
+        PY_MINOR="$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+        echo "    Instalowanie python3-venv (python${PY_MINOR}-venv)..."
+        sudo apt-get update
+        sudo apt-get install -y "python${PY_MINOR}-venv" || sudo apt-get install -y python3-venv
+    fi
 fi
 
-# 3. Tworzenie wirtualnego środowiska
-echo "[3/5] Tworzenie wirtualnego środowiska (venv)..."
-if [ ! -d "venv" ]; then
+# 2. Uprawnienia do portu szeregowego (dialout / uucp)
+echo "[2/6] Konfiguracja uprawnień do portu szeregowego..."
+SERIAL_GROUP=""
+if getent group dialout >/dev/null 2>&1; then
+    SERIAL_GROUP="dialout"
+elif getent group uucp >/dev/null 2>&1; then
+    SERIAL_GROUP="uucp"
+fi
+
+if [ -n "$SERIAL_GROUP" ]; then
+    if ! id -nG "$USER" | grep -qw "$SERIAL_GROUP"; then
+        echo "    Dodawanie użytkownika $USER do grupy $SERIAL_GROUP (wymagane sudo)..."
+        sudo usermod -aG "$SERIAL_GROUP" "$USER"
+        echo "    -> UWAGA: Po instalacji wyloguj się i zaloguj ponownie (lub uruchom usługę systemd), aby uprawnienia portu zadziałały."
+    else
+        echo "    Użytkownik $USER należy już do grupy $SERIAL_GROUP."
+    fi
+fi
+
+# 3. Tworzenie lub naprawa venv
+echo "[3/6] Przygotowanie wirtualnego środowiska (venv)..."
+if [ ! -x "venv/bin/python" ] || [ ! -f "venv/bin/activate" ]; then
+    if [ -d "venv" ]; then
+        echo "    Wykryto niepełny katalog venv — tworzenie od nowa..."
+        rm -rf venv
+    fi
     python3 -m venv venv
-    echo "Venv utworzone pomyślnie."
+    echo "    Venv utworzone pomyślnie."
 else
-    echo "Venv już istnieje, pomijam ten krok."
+    echo "    Venv już istnieje, pomijam tworzenie."
 fi
 
-# 4. Aktywacja i aktualizacja narzędzia instalacyjnego
-echo "[4/5] Aktywacja środowiska i aktualizacja PIP..."
-source venv/bin/activate
-python3 -m pip install --upgrade pip > /dev/null
+# 4. Instalacja pakietów (online lub 100% offline z wheels/)
+echo "[4/6] Instalacja zależności z requirements.txt..."
+if [ ! -f "requirements.txt" ]; then
+    echo "[BŁĄD] Brak pliku requirements.txt!"
+    exit 1
+fi
 
-# 5. Instalacja bibliotek z requirements.txt
-echo "[5/5] Instalacja wymaganych bibliotek..."
-if [ -f "requirements.txt" ]; then
-    pip install -r requirements.txt
-    echo ""
-    echo "=========================================="
-    echo "   INSTALACJA ZAKOŃCZONA SUKCESEM!"
-    echo "=========================================="
+if [ "$OFFLINE_MODE" -eq 1 ]; then
+    echo "    Tryb OFFLINE wykryty — instalacja z lokalnego folderu wheels/ ..."
+    if ! ls wheels/*.whl >/dev/null 2>&1; then
+        echo "[BŁĄD] Wybrano --offline, ale folder wheels/ nie zawiera plików .whl!"
+        echo "Uruchom najpierw ./prepare_offline.sh na maszynie z internetem."
+        exit 1
+    fi
+    ./venv/bin/python -m pip install --no-index --find-links=wheels -r requirements.txt
 else
-    echo ""
-    echo "[OSTRZEŻENIE] Brak pliku requirements.txt! Pakiety nie zostały zainstalowane."
+    echo "    Tryb ONLINE — aktualizacja pip i pobieranie pakietów..."
+    ./venv/bin/python -m pip install --upgrade pip >/dev/null 2>&1 || true
+    ./venv/bin/python -m pip install -r requirements.txt
+fi
+
+# Nadanie uprawnień wykonywania skryptom pomocniczym
+chmod +x start.sh cli.sh install_service.sh prepare_offline.sh 2>/dev/null || true
+
+# 5. Weryfikacja po instalacji (foldery userów, domyślny port Linux, pytest)
+echo ""
+echo "[5/6] Weryfikacja po instalacji (foldery, porty, pytest)..."
+./venv/bin/python -m core.post_install
+
+# 6. Automatyczne wykrywanie systemd i instalacja usługi w tle
+echo ""
+echo "[6/6] Wykrywanie menedżera usług (systemd)..."
+if [ -d "/run/systemd/system" ] && command -v systemctl >/dev/null 2>&1; then
+    echo "    Wykryto działający systemd."
+    INSTALL_SVC=0
+    if [ "$AUTO_SERVICE" -eq 1 ]; then
+        INSTALL_SVC=1
+    elif [ "$NO_PROMPT" -eq 0 ] && [ -t 0 ]; then
+        read -r -p "    Czy zainstalować i uruchomić usługę tdc-server.service (autostart po restarcie)? [t/N]: " ans
+        if [[ "$ans" =~ ^[tTyY]$ ]]; then
+            INSTALL_SVC=1
+        fi
+    fi
+
+    if [ "$INSTALL_SVC" -eq 1 ]; then
+        ./install_service.sh
+    else
+        echo "    Pominięto instalację usługi. Możesz ją włączyć później: ./install_service.sh"
+    fi
+else
+    echo "    System nie używa systemd — pomijam konfigurację usługi."
 fi
 
 echo ""
-echo "Aby zacząć pracę z aplikacją, wpisz w terminalu:"
-echo "source venv/bin/activate"
-echo "python3 2_stoper.py"
+echo "=================================================="
+echo "    INSTALACJA I WERYFIKACJA ZAKOŃCZONE SUKCESEM!"
+echo "=================================================="
+echo ""
+echo "Uruchamianie bez ręcznego 'source venv/bin/activate':"
+echo "  ./start.sh          - uruchom serwer (sprzęt Serial)"
+echo "  ./start.sh --mock   - uruchom serwer w trybie symulatora"
+echo "  ./cli.sh            - otwórz menu sterowania CLI"
 echo ""

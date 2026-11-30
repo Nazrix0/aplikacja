@@ -1,0 +1,88 @@
+"""Testy parsera ramek HEX TIA-V110, precyzji Decimal, overflow i obliczeń różnic/detrendingu."""
+
+from decimal import Decimal
+
+from core.parser import (
+    CLOCK_FACTOR,
+    MAX_TS_CNT,
+    compute_detrended,
+    compute_pair_differences,
+    compute_timestamp_ns,
+    parse_raw_data,
+    parse_raw_frames,
+)
+
+
+def test_parse_raw_frames_valid_and_noisy():
+    raw = (
+        "szum_przed\n"
+        "01 00000005 000000000064 2000\r\n"
+        "uszkodzona linia XYZ\n"
+        "02 00000006 0000000000C8 0000\n"
+    )
+    frames = parse_raw_frames(raw)
+    assert len(frames) == 2
+
+    assert frames[0].channel == 1
+    assert frames[0].event_cnt == 5
+    assert frames[0].ts_cnt == 0x64
+    assert frames[0].ts_fine == 0x2000
+
+    assert frames[1].channel == 2
+    assert frames[1].event_cnt == 6
+    assert frames[1].ts_cnt == 0xC8
+    assert frames[1].ts_fine == 0
+
+
+def test_compute_timestamp_ns_decimal_precision():
+    # ts_cnt=100, ts_fine=8192 (=0.5 taktu) => 100.5 * (1 / 0.55) ns
+    val = compute_timestamp_ns(100, 8192, overflow_count=0)
+    expected = Decimal("100.5") * CLOCK_FACTOR
+    assert val == expected
+    assert isinstance(val, Decimal)
+
+
+def test_parse_raw_data_detects_42bit_overflow():
+    last_ts = {}
+    overflows = {}
+
+    frame1 = f"01 00000001 {MAX_TS_CNT - 5:012X} 0000"
+    frame2 = "01 00000002 00000000000A 0000"
+
+    res1 = parse_raw_data(frame1, last_ts, overflows)
+    res2 = parse_raw_data(frame2, last_ts, overflows)
+
+    assert res1[0].overflow_count == 0
+    assert res2[0].overflow_count == 1
+    assert res2[0].parsed_value_ns > res1[0].parsed_value_ns
+
+
+def test_compute_pair_differences_and_subtract_mean():
+    samples_a = [
+        {"parsed_value": "1000000010.0", "timestamp": "2026-01-01T00:00:01Z"},
+        {"parsed_value": "2000000012.0", "timestamp": "2026-01-01T00:00:02Z"},
+        {"parsed_value": "3000000014.0", "timestamp": "2026-01-01T00:00:03Z"},
+    ]
+    samples_b = [
+        {"parsed_value": "1000000000.0", "timestamp": "2026-01-01T00:00:01Z"},
+        {"parsed_value": "2000000000.0", "timestamp": "2026-01-01T00:00:02Z"},
+        {"parsed_value": "3000000000.0", "timestamp": "2026-01-01T00:00:03Z"},
+    ]
+
+    res = compute_pair_differences(samples_a, samples_b, subtract_mean=False)
+    assert res["count"] == 3
+    assert Decimal(res["mean_ns"]) == Decimal("12.0")
+    assert [p["plot_value_ns"] for p in res["points"]] == [10.0, 12.0, 14.0]
+
+    res_centered = compute_pair_differences(samples_a, samples_b, subtract_mean=True)
+    assert [p["plot_value_ns"] for p in res_centered["points"]] == [-2.0, 0.0, 2.0]
+
+
+def test_compute_detrended_removes_1pps_ramp():
+    samples = [
+        {"parsed_value": "500.0"},
+        {"parsed_value": "1000000501.5"},
+        {"parsed_value": "2000000499.0"},
+    ]
+    det = compute_detrended(samples, period_ns=1_000_000_000)
+    assert [d["detrended_float"] for d in det] == [0.0, 1.5, -1.0]

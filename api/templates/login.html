@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Logowanie — System TDC (TIA-V110)</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body class="login-body">
+    <div class="login-card">
+        <h1>System TDC — TIA-V110</h1>
+        <p class="sub">Zaloguj się, aby sterować sprzętem i przeglądać pomiary.</p>
+
+        {% if error %}
+        <div class="error-box">{{ error }}</div>
+        {% endif %}
+
+        <form method="post" action="{{ url_for('auth.login_page') }}">
+            <div class="field">
+                <label for="username">Login</label>
+                <input type="text" id="username" name="username" required autofocus autocomplete="username">
+            </div>
+            <div class="field">
+                <label for="password">Hasło</label>
+                <input type="password" id="password" name="password" required autocomplete="current-password">
+            </div>
+            <button type="submit" class="primary" style="width:100%;justify-content:center;padding:10px;">
+                Zaloguj się
+            </button>
+        </form>
+    </div>
+</body>
+</html>

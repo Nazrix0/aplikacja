@@ -1,0 +1,484 @@
+"""Warstwa zapisu danych: SQLite (WAL, sesje per użytkownik) oraz pliki TXT/CSV w folderze użytkownika."""
+
+import csv
+from datetime import datetime, timezone
+from decimal import Decimal
+import io
+import json
+import logging
+import os
+import sqlite3
+import threading
+from typing import Any, Dict, List, Optional, TextIO
+
+from core.parser import ParsedMeasurement
+
+logger = logging.getLogger(__name__)
+
+
+def utc_now_iso() -> str:
+    """Zwraca bieżący czas UTC w jednoznacznym formacie ISO-8601 z sufiksem Z."""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+class MeasurementStorage:
+    """
+    Zarządza bazą SQLite (w trybie WAL dla bezpiecznego współbieżnego dostępu)
+    oraz zapisem plików TXT w indywidualnym folderze każdego użytkownika.
+    """
+
+    def __init__(
+        self,
+        output_dir: str = "wyniki_pomiarow",
+        db_filename: str = "baza_lokalna.db",
+        save_txt_files: bool = True,
+    ):
+        self.output_dir = output_dir
+        self.save_txt_files = save_txt_files
+        os.makedirs(self.output_dir, exist_ok=True)
+        self.db_path = os.path.join(self.output_dir, db_filename)
+
+        self._write_lock = threading.RLock()
+        self._file_handles: Dict[int, Dict[int, Dict[str, TextIO]]] = {}
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, timeout=10.0, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA busy_timeout=5000;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+        return conn
+
+    def _init_db(self) -> None:
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    conn.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS sessions (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            name TEXT NOT NULL,
+                            username TEXT NOT NULL,
+                            folder TEXT NOT NULL,
+                            started_at TEXT NOT NULL,
+                            stopped_at TEXT,
+                            status TEXT NOT NULL,
+                            sample_limit INTEGER DEFAULT 0,
+                            active_channels TEXT NOT NULL,
+                            config_snapshot TEXT,
+                            sample_count INTEGER DEFAULT 0
+                        )
+                        """
+                    )
+                    conn.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS measurements (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                            timestamp TEXT NOT NULL,
+                            channel INTEGER NOT NULL,
+                            event_cnt INTEGER,
+                            ts_cnt INTEGER,
+                            ts_fine INTEGER,
+                            overflow_count INTEGER DEFAULT 0,
+                            raw_data TEXT NOT NULL,
+                            parsed_value TEXT NOT NULL
+                        )
+                        """
+                    )
+                    conn.execute(
+                        """
+                        CREATE INDEX IF NOT EXISTS idx_measurements_session_channel
+                        ON measurements (session_id, channel, id)
+                        """
+                    )
+            finally:
+                conn.close()
+
+    def get_user_folder(self, folder_name: str) -> str:
+        """Zwraca (i tworzy w razie potrzeby) katalog pomiarów konkretnego użytkownika."""
+        safe_name = os.path.basename(folder_name.strip()) or "default"
+        user_dir = os.path.join(self.output_dir, safe_name)
+        os.makedirs(user_dir, exist_ok=True)
+        return user_dir
+
+    def create_session(
+        self,
+        username: str,
+        user_folder: str,
+        active_channels: List[int],
+        sample_limit: int = 0,
+        name: Optional[str] = None,
+        config_snapshot: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Tworzy nową sesję pomiarową w SQLite oraz pliki TXT w folderze użytkownika."""
+        started_at = utc_now_iso()
+        ts_label = datetime.now().strftime("%Y%m%d_%H%M%S")
+        session_name = (name or "").strip() or f"Pomiar_{ts_label}"
+        user_dir = self.get_user_folder(user_folder)
+
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    cur = conn.execute(
+                        """
+                        INSERT INTO sessions (
+                            name, username, folder, started_at, status,
+                            sample_limit, active_channels, config_snapshot, sample_count
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
+                        """,
+                        (
+                            session_name,
+                            username,
+                            os.path.basename(user_dir),
+                            started_at,
+                            "running",
+                            int(sample_limit),
+                            json.dumps(active_channels),
+                            json.dumps(config_snapshot or {}, ensure_ascii=False),
+                        ),
+                    )
+                    session_id = int(cur.lastrowid)
+            finally:
+                conn.close()
+
+            if self.save_txt_files:
+                self._open_session_txt_files(session_id, user_dir, ts_label, active_channels)
+
+        return self.get_session(session_id)
+
+    def _open_session_txt_files(
+        self,
+        session_id: int,
+        user_dir: str,
+        ts_label: str,
+        channels: List[int],
+    ) -> None:
+        handles: Dict[int, Dict[str, TextIO]] = {}
+        for ch in channels:
+            raw_path = os.path.join(user_dir, f"sesja_{session_id}_{ts_label}_raw_ch{ch}.txt")
+            parsed_path = os.path.join(user_dir, f"sesja_{session_id}_{ts_label}_przeliczone_ch{ch}.txt")
+            try:
+                f_raw = open(raw_path, "a", encoding="utf-8")
+                f_parsed = open(parsed_path, "a", encoding="utf-8")
+                f_raw.write(f"SUROWE DANE (HEX) - SESJA {session_id} - INPUT {ch}\n" + "-" * 50 + "\n")
+                f_parsed.write(f"PRZELICZONA WARTOSC [ns] - SESJA {session_id} - INPUT {ch}\n" + "-" * 50 + "\n")
+                f_raw.flush()
+                f_parsed.flush()
+                handles[ch] = {"raw": f_raw, "parsed": f_parsed}
+            except OSError as exc:
+                logger.error("[Storage] Błąd tworzenia plików TXT dla kanału %s: %s", ch, exc)
+        self._file_handles[session_id] = handles
+
+    def append_measurements(self, session_id: int, items: List[ParsedMeasurement]) -> int:
+        """Zapisuje paczkę pomiarów do SQLite i plików TXT (atomowo i wydajnie)."""
+        if not items:
+            return 0
+
+        now_iso = utc_now_iso()
+        rows = [
+            (
+                session_id,
+                now_iso,
+                m.channel,
+                m.event_cnt,
+                m.ts_cnt,
+                m.ts_fine,
+                m.overflow_count,
+                m.raw_hex,
+                str(m.parsed_value_ns),
+            )
+            for m in items
+        ]
+
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    conn.executemany(
+                        """
+                        INSERT INTO measurements (
+                            session_id, timestamp, channel, event_cnt,
+                            ts_cnt, ts_fine, overflow_count, raw_data, parsed_value
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        rows,
+                    )
+                    conn.execute(
+                        "UPDATE sessions SET sample_count = sample_count + ? WHERE id = ?",
+                        (len(items), session_id),
+                    )
+            finally:
+                conn.close()
+
+            handles_for_session = self._file_handles.get(session_id, {})
+            for m in items:
+                ch_handles = handles_for_session.get(m.channel)
+                if ch_handles:
+                    try:
+                        ch_handles["raw"].write(f"{m.raw_hex}\n")
+                        ch_handles["parsed"].write(f"{m.parsed_value_ns:.6f}\n")
+                    except OSError as exc:
+                        logger.error("[Storage] Błąd zapisu TXT dla kanału %s: %s", m.channel, exc)
+
+            for ch_handles in handles_for_session.values():
+                try:
+                    ch_handles["raw"].flush()
+                    ch_handles["parsed"].flush()
+                except OSError:
+                    pass
+
+        return len(items)
+
+    def finish_session(self, session_id: int, status: str = "stopped") -> Optional[Dict[str, Any]]:
+        """Zamyka sesję pomiarową (ustawia status i czas zakończenia) oraz zamyka uchwyty TXT."""
+        stopped_at = utc_now_iso()
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    conn.execute(
+                        "UPDATE sessions SET stopped_at = ?, status = ? WHERE id = ?",
+                        (stopped_at, status, session_id),
+                    )
+            finally:
+                conn.close()
+
+            handles = self._file_handles.pop(session_id, {})
+            for ch_handles in handles.values():
+                for fh in ch_handles.values():
+                    try:
+                        fh.close()
+                    except OSError:
+                        pass
+
+        return self.get_session(session_id)
+
+    def _row_to_session(self, row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "id": row["id"],
+            "name": row["name"],
+            "username": row["username"],
+            "folder": row["folder"],
+            "folder_path": os.path.join(self.output_dir, row["folder"]),
+            "started_at": row["started_at"],
+            "stopped_at": row["stopped_at"],
+            "status": row["status"],
+            "sample_limit": row["sample_limit"],
+            "active_channels": json.loads(row["active_channels"] or "[]"),
+            "config_snapshot": json.loads(row["config_snapshot"] or "{}"),
+            "sample_count": row["sample_count"],
+        }
+
+    def get_session(self, session_id: int) -> Optional[Dict[str, Any]]:
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
+            if not row:
+                return None
+            session = self._row_to_session(row)
+            counts_rows = conn.execute(
+                "SELECT channel, COUNT(*) AS cnt FROM measurements WHERE session_id = ? GROUP BY channel ORDER BY channel",
+                (session_id,),
+            ).fetchall()
+            session["channel_counts"] = {str(r["channel"]): r["cnt"] for r in counts_rows}
+            return session
+        finally:
+            conn.close()
+
+    def list_sessions(self, username: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
+        """Zwraca listę wszystkich sesji (najnowsze najpierw), opcjonalnie filtrowaną po użytkowniku."""
+        conn = self._connect()
+        try:
+            if username:
+                rows = conn.execute(
+                    "SELECT * FROM sessions WHERE username = ? ORDER BY id DESC LIMIT ?",
+                    (username, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM sessions ORDER BY id DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            return [self._row_to_session(r) for r in rows]
+        finally:
+            conn.close()
+
+    def get_latest_session_id(self) -> Optional[int]:
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT id FROM sessions ORDER BY id DESC LIMIT 1").fetchone()
+            return int(row["id"]) if row else None
+        finally:
+            conn.close()
+
+    def delete_session(self, session_id: int) -> bool:
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    cur = conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+                    return cur.rowcount > 0
+            finally:
+                conn.close()
+
+    def get_channel_measurements(
+        self,
+        channel: int,
+        session_id: Optional[int] = None,
+        limit: int = 500,
+        start_time: Optional[str] = None,
+        end_time: Optional[str] = None,
+        latest: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """
+        Zwraca pomiary dla wskazanego kanału w porządku chronologicznym (od najstarszego do najnowszego).
+        Gdy `latest=True` i `limit > 0`, pobiera `limit` NAJNOWSZYCH próbek, a następnie zwraca je rosnąco.
+        """
+        conn = self._connect()
+        try:
+            where_clauses = ["channel = ?"]
+            params: List[Any] = [channel]
+
+            if session_id is not None:
+                where_clauses.append("session_id = ?")
+                params.append(session_id)
+            if start_time:
+                where_clauses.append("timestamp >= ?")
+                params.append(start_time)
+            if end_time:
+                where_clauses.append("timestamp <= ?")
+                params.append(end_time)
+
+            where_sql = " AND ".join(where_clauses)
+            if limit and limit > 0:
+                if latest:
+                    sql = f"""
+                        SELECT * FROM (
+                            SELECT id, session_id, timestamp, channel, event_cnt,
+                                   ts_cnt, ts_fine, overflow_count, raw_data, parsed_value
+                            FROM measurements
+                            WHERE {where_sql}
+                            ORDER BY id DESC
+                            LIMIT ?
+                        ) sub ORDER BY id ASC
+                    """
+                else:
+                    sql = f"""
+                        SELECT id, session_id, timestamp, channel, event_cnt,
+                               ts_cnt, ts_fine, overflow_count, raw_data, parsed_value
+                        FROM measurements
+                        WHERE {where_sql}
+                        ORDER BY id ASC
+                        LIMIT ?
+                    """
+                params.append(limit)
+            else:
+                sql = f"""
+                    SELECT id, session_id, timestamp, channel, event_cnt,
+                           ts_cnt, ts_fine, overflow_count, raw_data, parsed_value
+                    FROM measurements
+                    WHERE {where_sql}
+                    ORDER BY id ASC
+                """
+
+            rows = conn.execute(sql, params).fetchall()
+            result = []
+            for r in rows:
+                val_str = r["parsed_value"]
+                result.append(
+                    {
+                        "id": r["id"],
+                        "session_id": r["session_id"],
+                        "timestamp": r["timestamp"],
+                        "channel": r["channel"],
+                        "event_cnt": r["event_cnt"],
+                        "ts_cnt": r["ts_cnt"],
+                        "ts_fine": r["ts_fine"],
+                        "overflow_count": r["overflow_count"],
+                        "raw_hex": r["raw_data"],
+                        "parsed_value": val_str,
+                        "value_ns": float(Decimal(val_str)) if val_str else 0.0,
+                    }
+                )
+            return result
+        finally:
+            conn.close()
+
+    def export_session_csv(self, session_id: int, channel: Optional[int] = None) -> str:
+        """Generuje zawartość pliku CSV dla wybranej sesji (opcjonalnie jednego kanału)."""
+        conn = self._connect()
+        try:
+            if channel is not None:
+                rows = conn.execute(
+                    """
+                    SELECT id, session_id, timestamp, channel, event_cnt, ts_cnt, ts_fine,
+                           overflow_count, raw_data, parsed_value
+                    FROM measurements
+                    WHERE session_id = ? AND channel = ?
+                    ORDER BY id ASC
+                    """,
+                    (session_id, channel),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id, session_id, timestamp, channel, event_cnt, ts_cnt, ts_fine,
+                           overflow_count, raw_data, parsed_value
+                    FROM measurements
+                    WHERE session_id = ?
+                    ORDER BY id ASC
+                    """,
+                    (session_id,),
+                ).fetchall()
+        finally:
+            conn.close()
+
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(
+            [
+                "id",
+                "session_id",
+                "timestamp_utc",
+                "channel",
+                "event_cnt",
+                "ts_cnt",
+                "ts_fine",
+                "overflow_count",
+                "raw_hex",
+                "parsed_value_ns",
+            ]
+        )
+        for r in rows:
+            writer.writerow(
+                [
+                    r["id"],
+                    r["session_id"],
+                    r["timestamp"],
+                    r["channel"],
+                    r["event_cnt"],
+                    r["ts_cnt"],
+                    r["ts_fine"],
+                    r["overflow_count"],
+                    r["raw_data"],
+                    r["parsed_value"],
+                ]
+            )
+        return buf.getvalue()
+
+    def close_all(self) -> None:
+        """Bezpiecznie zamyka wszystkie otwarte pliki TXT (np. przy zamykaniu serwera)."""
+        with self._write_lock:
+            for session_id in list(self._file_handles.keys()):
+                handles = self._file_handles.pop(session_id, {})
+                for ch_handles in handles.values():
+                    for fh in ch_handles.values():
+                        try:
+                            fh.close()
+                        except OSError:
+                            pass
