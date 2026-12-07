@@ -52,9 +52,19 @@ def prepare_environment(config_path: str = "config.json") -> int:
     storage.close_all()
     print(f"  Katalogi userów   : gotowe ({len(created_folders)} użytkowników w {os.path.abspath(cfg['storage']['output_dir'])})")
 
-    # 4. Uruchomienie testów automatycznych pytest
+    # 4. Ostrzeżenie o błędnej zmiennej środowiskowej MPLBACKEND (np. MPLBACKEND=ggplot)
+    env = os.environ.copy()
+    raw_mpl = env.get("MPLBACKEND", "").strip()
+    if raw_mpl and raw_mpl.lower() == "ggplot":
+        print(
+            "  [UWAGA] Masz ustawioną błędną zmienną środowiskową MPLBACKEND='ggplot' "
+            "(to styl, nie backend Matplotlib). Usuń ją z ~/.bashrc (unset MPLBACKEND)."
+        )
+    env["MPLBACKEND"] = "Agg"
+
+    # 5. Uruchomienie testów automatycznych pytest
     print("\n[Testy] Uruchamianie pakietu weryfikacyjnego pytest...")
-    result = subprocess.run([sys.executable, "-m", "pytest", "-q"], check=False)
+    result = subprocess.run([sys.executable, "-m", "pytest", "-q"], env=env, check=False)
     if result.returncode == 0:
         print("\n[OK] Weryfikacja zakończona pomyślnie — wszystkie testy przeszły!")
     else:

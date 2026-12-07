@@ -1,4 +1,6 @@
-"""Narzędzie analityczne offline Matplotlib dla plików TXT oraz bazy SQLite (obsługuje sesje i ns)."""
+"""Narzędzie analityczne offline Matplotlib dla plików TXT oraz bazy SQLite (obsługuje sesje, ns i tryb bezokienkowy SSH)."""
+
+from __future__ import annotations
 
 import argparse
 from decimal import Decimal
@@ -6,10 +8,48 @@ import os
 import sqlite3
 import sys
 
-import matplotlib.pyplot as plt
-import numpy as np
+VALID_MPL_BACKENDS = {
+    "agg", "cairo", "pdf", "pgf", "ps", "svg", "template",
+    "tkagg", "tkcairo", "qtagg", "qtcairo", "qt5agg", "qt5cairo",
+    "gtk3agg", "gtk3cairo", "gtk4agg", "gtk4cairo",
+    "wx", "wxagg", "wxcairo", "macosx", "webagg", "nbagg",
+}
 
-plt.style.use("ggplot")
+
+def _configure_matplotlib_backend(output_path: str | None = None) -> tuple[bool, str | None]:
+    """
+    Zabezpiecza przed błędną zmienną środowiskową MPLBACKEND (np. 'ggplot')
+    oraz środowiskiem Linux bez serwera X11/Wayland (SSH) lub bez pakietu python3-tk.
+    Zwraca: (use_headless_png, warning_message).
+    """
+    warning = None
+    env_backend = os.environ.get("MPLBACKEND", "").strip()
+    if env_backend and env_backend.lower() not in VALID_MPL_BACKENDS:
+        warning = (
+            f"[Uwaga] Wykryto nieprawidłową zmienną środowiskową MPLBACKEND='{env_backend}' "
+            f"(to nazwa stylu, nie backendu) — ignoruję ją."
+        )
+        os.environ.pop("MPLBACKEND", None)
+
+    is_headless_linux = (
+        sys.platform.startswith("linux")
+        and not os.environ.get("DISPLAY")
+        and not os.environ.get("WAYLAND_DISPLAY")
+    )
+
+    if output_path or is_headless_linux:
+        os.environ["MPLBACKEND"] = "Agg"
+        return True, warning
+
+    # Jeśli na Linuxie brak tkinter/GUI, bezpiecznie przełącz na Agg (zapis do PNG)
+    if sys.platform.startswith("linux") and not os.environ.get("MPLBACKEND"):
+        try:
+            import tkinter  # noqa: F401
+        except Exception:
+            os.environ["MPLBACKEND"] = "Agg"
+            return True, warning or "[Uwaga] Brak pakietu python3-tk — zapisuję wykres do pliku PNG zamiast okna GUI."
+
+    return False, warning
 
 
 def wczytaj_dane(nazwa_pliku):
@@ -116,7 +156,7 @@ def main():
     parser = argparse.ArgumentParser(
         description="Narzędzie Analityczne TDC (offline) — Porównywanie i wizualizacja danych [ns].",
         epilog="Przykład (Pliki): python wyniki.py -p1 plik_ch1.txt -p2 plik_ch2.txt\n"
-               "Przykład (Baza):  python wyniki.py -c1 1 -c2 2 -l 500 [-s ID_SESJI]",
+               "Przykład (Baza):  python wyniki.py -c1 1 -c2 2 -l 500 [-s ID_SESJI] [-o wykres.png]",
     )
 
     grupa_pliki = parser.add_argument_group("Źródło: Pliki Tekstowe")
@@ -133,6 +173,9 @@ def main():
     grupa_baza.add_argument("-l", "--limit", type=int, default=0, help="Liczba ostatnich próbek (0 = wszystkie)")
     grupa_baza.add_argument(
         "--okres", type=int, default=1_000_000_000, help="Okres detrendingu w ns (domyślnie 1s = 1000000000 ns)"
+    )
+    parser.add_argument(
+        "-o", "--output", default=None, help="Zapisz wykres do pliku PNG (automatyczne w trybie SSH/headless)"
     )
 
     args = parser.parse_args()
@@ -156,6 +199,18 @@ def main():
         print("[Ostrzeżenie] Brak danych do wyświetlenia.")
         sys.exit(1)
 
+    use_png, warning = _configure_matplotlib_backend(args.output)
+    if warning:
+        print(warning)
+
+    import matplotlib.pyplot as plt
+    import numpy as np
+
+    try:
+        plt.style.use("ggplot")
+    except Exception:
+        pass
+
     n_pairs = min(len(dane1), len(dane2))
     roznice = [float(dane1[i] - dane2[i]) for i in range(n_pairs)]
 
@@ -166,7 +221,10 @@ def main():
     dane2_detrend = [float(w - (base2 + Decimal(i) * okres)) for i, w in enumerate(dane2)]
 
     fig, (ax1, ax2, ax3) = plt.subplots(3, 1, figsize=(15, 13))
-    fig.canvas.manager.set_window_title("Analiza Danych TDC [ns]")
+    try:
+        fig.canvas.manager.set_window_title("Analiza Danych TDC [ns]")
+    except Exception:
+        pass
 
     x1 = np.arange(1, len(dane1) + 1)
     x2 = np.arange(1, len(dane2) + 1)
@@ -199,7 +257,12 @@ def main():
     ax3.legend(loc="upper left")
 
     plt.tight_layout(pad=2.5)
-    plt.show()
+    if use_png:
+        out_file = args.output or "wyniki_wykres.png"
+        plt.savefig(out_file, dpi=150)
+        print(f"[OK] Zapisano wykres do pliku: {os.path.abspath(out_file)}")
+    else:
+        plt.show()
 
 
 if __name__ == "__main__":

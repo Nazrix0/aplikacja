@@ -66,6 +66,33 @@ if ! python3 -m venv --help >/dev/null 2>&1 || ! python3 -c "import ensurepip" >
     fi
 fi
 
+# Opcjonalne pakiety systemowe dla wykresów lokalnych (wyniki.py) i bibliotek natywnych na Debian/Ubuntu
+if [ "$OFFLINE_MODE" -eq 0 ]; then
+    if command -v apt-get >/dev/null 2>&1; then
+        MISSING_PKGS=""
+        python3 -c "import tkinter" >/dev/null 2>&1 || MISSING_PKGS="$MISSING_PKGS python3-tk"
+        if [ -n "$MISSING_PKGS" ]; then
+            echo "    Doinstalowywanie opcjonalnych pakietów systemowych ($MISSING_PKGS)..."
+            sudo apt-get update >/dev/null 2>&1 || true
+            sudo apt-get install -y $MISSING_PKGS >/dev/null 2>&1 || \
+                echo "    [UWAGA] Nie udało się zainstalować ($MISSING_PKGS) — serwer WWW i tryb PNG będą działać normalnie."
+        fi
+    elif command -v dnf >/dev/null 2>&1; then
+        python3 -c "import tkinter" >/dev/null 2>&1 || \
+            sudo dnf install -y python3-tkinter >/dev/null 2>&1 || true
+    elif command -v pacman >/dev/null 2>&1; then
+        python3 -c "import tkinter" >/dev/null 2>&1 || \
+            sudo pacman -Sy --noconfirm tk >/dev/null 2>&1 || true
+    fi
+fi
+
+# Ostrzeżenie o błędnym MPLBACKEND w środowisku powłoki (np. MPLBACKEND=ggplot)
+if [ "${MPLBACKEND:-}" = "ggplot" ]; then
+    echo "    [UWAGA] Wykryto nieprawidłową zmienną środowiskową MPLBACKEND=ggplot w Twojej powłoce."
+    echo "            Na czas instalacji użyję MPLBACKEND=Agg. Usuń 'export MPLBACKEND=ggplot' z ~/.bashrc."
+    export MPLBACKEND="Agg"
+fi
+
 # 2. Uprawnienia do portu szeregowego (dialout / uucp)
 echo "[2/6] Konfiguracja uprawnień do portu szeregowego..."
 SERIAL_GROUP=""

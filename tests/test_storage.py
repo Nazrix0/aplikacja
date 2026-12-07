@@ -95,3 +95,13 @@ def test_wyniki_reads_new_sqlite_schema_and_txt(tmp_path):
         assert ch1_txt[0] == Decimal("1000000005.500000")
     finally:
         storage.close_all()
+
+
+def test_wyniki_handles_invalid_mplbackend_env(monkeypatch):
+    from wyniki import _configure_matplotlib_backend
+
+    monkeypatch.setenv("MPLBACKEND", "ggplot")
+    use_png, warning = _configure_matplotlib_backend(output_path="out.png")
+    assert use_png is True
+    assert warning is not None and "ggplot" in warning
+    assert os.environ.get("MPLBACKEND") == "Agg"
