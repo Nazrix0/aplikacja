@@ -482,6 +482,7 @@ class TDCController:
                 "device_mode": self._device.mode_name,
                 "port": cfg["device"]["port"],
                 "baudrate": cfg["device"]["baudrate"],
+                "data_cnt_command": cfg["device"].get("data_cnt_command", "dataCnt"),
                 "is_measuring": self._is_measuring,
                 "is_busy": self._is_busy,
                 "current_session_id": self._current_session_id,

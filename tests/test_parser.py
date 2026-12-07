@@ -1,9 +1,10 @@
 """Testy parsera ramek HEX TIA-V110, precyzji Decimal, overflow i obliczeń różnic/detrendingu."""
 
-from decimal import Decimal
+from decimal import Decimal, localcontext
 
 from core.parser import (
     CLOCK_FACTOR,
+    DECIMAL_PREC,
     MAX_TS_CNT,
     compute_detrended,
     compute_pair_differences,
@@ -35,9 +36,11 @@ def test_parse_raw_frames_valid_and_noisy():
 
 
 def test_compute_timestamp_ns_decimal_precision():
-    # ts_cnt=100, ts_fine=8192 (=0.5 taktu) => 100.5 * (1 / 0.55) ns
+    # ts_cnt=100, ts_fine=8192 (=0.5 taktu) => 100.5 * (1 / 0.55) ns w 35-cyfrowym kontekście
     val = compute_timestamp_ns(100, 8192, overflow_count=0)
-    expected = Decimal("100.5") * CLOCK_FACTOR
+    with localcontext() as ctx:
+        ctx.prec = DECIMAL_PREC
+        expected = Decimal("100.5") * CLOCK_FACTOR
     assert val == expected
     assert isinstance(val, Decimal)
 

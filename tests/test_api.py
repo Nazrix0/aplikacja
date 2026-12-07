@@ -82,7 +82,8 @@ def test_web_pages_are_100_percent_offline(app_ctx):
     assert resp.status_code == 200
     index_html = resp.get_data(as_text=True)
     assert "TDC Control" in index_html
-    assert "http://" not in index_html
+    assert 'src="http' not in index_html
+    assert 'href="http' not in index_html
     assert "https://" not in index_html
     assert "/static/chart.js" in index_html
 

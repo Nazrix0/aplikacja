@@ -1,15 +1,24 @@
 const PALETTE = ["#38bdf8", "#f472b6", "#22c55e", "#f59e0b", "#a78bfa", "#fb7185"];
 
-const state = {
+const charts = { main: null, archive: null };
+
+const viewState = {
+    activeView: "main",
     status: null,
-    sessions: [],
-    chartMode: "diff", // 'diff' | 'channel'
-    pairs: [{ id: 1, a: 1, b: 2, subtractMean: false }],
-    nextPairId: 2,
-    autoUpdateTimer: null,
-    selectedSessionId: "current",
-    chart: null,
     uiBusy: false,
+    autoUpdateTimer: null,
+    archiveSessions: [],
+    selectedArchiveId: null,
+    main: {
+        chartMode: "diff",
+        pairs: [{ id: 1, a: 1, b: 2, subtractMean: false }],
+        nextPairId: 2,
+    },
+    archive: {
+        chartMode: "diff",
+        pairs: [{ id: 1, a: 1, b: 2, subtractMean: false }],
+        nextPairId: 2,
+    },
 };
 
 function showToast(msg, type = "info") {
@@ -17,7 +26,26 @@ function showToast(msg, type = "info") {
     el.textContent = msg;
     el.className = "toast visible " + (type === "error" ? "error" : type === "success" ? "success" : "");
     clearTimeout(el._t);
-    el._t = setTimeout(() => el.classList.remove("visible"), 4000);
+    el._t = setTimeout(() => el.classList.remove("visible"), 4200);
+}
+
+function escapeHtml(str) {
+    return String(str || "").replace(/[&<>"']/g, (c) => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+    }[c]));
+}
+
+/**
+ * Formatuje dokładny string Decimal (bez przechodzenia przez JS 64-bit float!),
+ * dzięki czemu nawet po wielu dniach pomiaru nie giną pikosekundy na ekranie.
+ */
+function formatDecimalString(decStr, decimals = 6) {
+    if (decStr === null || decStr === undefined) return "Brak danych";
+    const s = String(decStr).trim();
+    if (!s) return "Brak danych";
+    const dot = s.indexOf(".");
+    if (dot === -1) return s;
+    return s.slice(0, dot + 1 + decimals);
 }
 
 async function apiFetch(url, options = {}) {
@@ -37,14 +65,50 @@ async function apiFetch(url, options = {}) {
     return data;
 }
 
+// --- Nawigacja pomiędzy 4 zakładkami ---
+
+function switchView(name) {
+    viewState.activeView = name;
+    ["main", "settings", "archive", "help"].forEach((v) => {
+        document.getElementById(`view-${v}`).classList.toggle("active", v === name);
+        document.getElementById(`nav-${v}`).classList.toggle("active", v === name);
+    });
+    if (name === "main" && charts.main) {
+        charts.main.resize();
+        charts.main.render();
+    }
+    if (name === "archive") {
+        loadArchiveSessions();
+        if (charts.archive && viewState.selectedArchiveId) {
+            setTimeout(() => {
+                charts.archive.resize();
+                charts.archive.render();
+            }, 30);
+        }
+    }
+}
+
+// --- Blokada przycisków podczas pomiaru / wysyłki komend ---
+
 function setControlsLocked(locked) {
     document.querySelectorAll(".lock-on-measure").forEach((el) => {
         el.disabled = locked;
     });
 }
 
+function applyLockState() {
+    const measuring = !!(viewState.status && viewState.status.is_measuring);
+    const busy = viewState.uiBusy || !!(viewState.status && viewState.status.is_busy);
+    setControlsLocked(measuring || busy);
+
+    const startBtn = document.getElementById("btn-start");
+    const stopBtn = document.getElementById("btn-stop");
+    if (startBtn) startBtn.disabled = measuring || busy;
+    if (stopBtn) stopBtn.disabled = !measuring;
+}
+
 async function runAction(fn, successMsg = null) {
-    state.uiBusy = true;
+    viewState.uiBusy = true;
     setControlsLocked(true);
     try {
         const res = await fn();
@@ -55,29 +119,19 @@ async function runAction(fn, successMsg = null) {
         showToast(err.message, "error");
         await refreshStatus();
     } finally {
-        state.uiBusy = false;
+        viewState.uiBusy = false;
         applyLockState();
     }
 }
 
-function applyLockState() {
-    const measuring = !!(state.status && state.status.is_measuring);
-    const busy = state.uiBusy || !!(state.status && state.status.is_busy);
-    setControlsLocked(measuring || busy);
-
-    const startBtn = document.getElementById("btn-start");
-    const stopBtn = document.getElementById("btn-stop");
-    if (startBtn) startBtn.disabled = measuring || busy;
-    if (stopBtn) stopBtn.disabled = !measuring;
-}
+// --- Odświeżanie statusu sprzętu ---
 
 async function refreshStatus() {
     try {
         const st = await apiFetch("/api/status");
-        const firstLoad = !state.status;
-        state.status = st;
+        const firstLoad = !viewState.status;
+        viewState.status = st;
 
-        // Topbar
         const dot = document.getElementById("status-dot");
         dot.className = "dot " + (st.is_measuring ? "measuring" : (st.connected ? "connected" : ""));
 
@@ -91,7 +145,11 @@ async function refreshStatus() {
             : "GOTOWY (IDLE)";
         measPill.className = "pill " + (st.is_measuring ? "warn" : "ok");
 
-        // Active measurement banner (widoczny dla wszystkich użytkowników)
+        const portBadge = document.getElementById("main-port-badge");
+        if (portBadge) {
+            portBadge.textContent = `Tryb: ${st.device_mode.toUpperCase()} • Port: ${st.port} • Kanały: [${st.active_channels.join(", ")}]`;
+        }
+
         const banner = document.getElementById("active-banner");
         if (st.is_measuring) {
             const limitText = st.sample_limit > 0 ? ` / ${st.sample_limit}` : " (bez limitu)";
@@ -102,15 +160,18 @@ async function refreshStatus() {
             banner.classList.remove("visible");
         }
 
-        // Sync pól konfiguracji (przy pierwszym ładowaniu lub gdy użytkownik nie edytuje)
         if (firstLoad) {
             document.getElementById("cfg-port").value = st.port;
             document.getElementById("cfg-baud").value = st.baudrate;
             document.getElementById("cfg-mode").value = st.device_mode;
             document.getElementById("cfg-interval").value = st.read_interval;
             document.getElementById("cfg-refclk").value = st.ref_clk;
+            document.getElementById("cfg-datacnt").value = st.data_cnt_command || "dataCnt";
             renderChannelControls(st);
-            renderPairsEditor();
+            populateStabilityChannelSelects("main", st.available_channels, st.active_channels);
+            populateStabilityChannelSelects("archive", st.available_channels, st.active_channels);
+            renderPairsEditor("main");
+            renderPairsEditor("archive");
         } else {
             updateChannelControlValues(st);
         }
@@ -120,6 +181,16 @@ async function refreshStatus() {
     } catch (err) {
         console.error("Błąd odświeżania statusu:", err);
     }
+}
+
+function populateStabilityChannelSelects(ctx, available, active) {
+    const c1 = document.getElementById(`${ctx}-stab-ch1`);
+    const c2 = document.getElementById(`${ctx}-stab-ch2`);
+    if (!c1 || !c2) return;
+    const def1 = (active && active[0]) || available[0] || 1;
+    const def2 = (active && active[1]) || available[1] || def1;
+    c1.innerHTML = available.map((ch) => `<option value="${ch}" ${ch === def1 ? "selected" : ""}>CH${ch}</option>`).join("");
+    c2.innerHTML = available.map((ch) => `<option value="${ch}" ${ch === def2 ? "selected" : ""}>CH${ch}</option>`).join("");
 }
 
 function renderChannelControls(st) {
@@ -175,7 +246,8 @@ function renderLiveCards(st) {
         const last = st.last_values[String(ch)];
         const card = document.createElement("div");
         card.className = "live-card";
-        const valText = last ? `${Number(last.value_ns).toFixed(3)} ns` : "Brak danych";
+        // Bezpośrednie formatowanie stringa Decimal (bez utraty precyzji JS float!)
+        const valText = last ? `${formatDecimalString(last.parsed_value, 6)} ns` : "Brak danych";
         const metaText = last
             ? `Event #${last.event_cnt} • ${new Date(last.timestamp).toLocaleTimeString()}`
             : `Próg: ${st.thresholds[String(ch)]} V | Zbocze: ${st.edges[String(ch)]}`;
@@ -188,11 +260,13 @@ function renderLiveCards(st) {
     });
 }
 
+// --- Sterowanie sprzętem (Ustawienia + Pomiar) ---
+
 async function scanPorts() {
     await runAction(async () => {
         const data = await apiFetch("/api/device/ports");
         const sel = document.getElementById("port-suggestions");
-        sel.innerHTML = `<option value="">-- Wykryte porty (${data.ports.length}) --</option>`;
+        sel.innerHTML = `<option value="">-- Wykryte porty (${data.ports.length}) --</option><option value="auto">auto (wykryj automatycznie)</option>`;
         data.ports.forEach((p) => {
             const opt = document.createElement("option");
             opt.value = p.device;
@@ -214,32 +288,29 @@ async function saveDeviceConfig() {
         baudrate: Number(document.getElementById("cfg-baud").value),
         mode: document.getElementById("cfg-mode").value,
         read_interval: Number(document.getElementById("cfg-interval").value),
+        data_cnt_command: document.getElementById("cfg-datacnt").value.trim() || "dataCnt",
         active_channels: activeChannels,
     };
     await runAction(
         () => apiFetch("/api/device/config", { method: "PUT", body: JSON.stringify(payload) }),
-        "Zapisano konfigurację urządzenia i aktywne kanały."
+        "Zapisano ustawienia portu COM i aktywne kanały."
     );
-    renderPairsEditor();
+    renderPairsEditor("main");
 }
 
 async function connectDevice() {
     await runAction(() => apiFetch("/api/device/connect", { method: "POST" }), "Połączono z urządzeniem.");
 }
-
 async function disconnectDevice() {
     await runAction(() => apiFetch("/api/device/disconnect", { method: "POST" }), "Rozłączono z urządzeniem.");
 }
-
 async function calibrateDevice() {
     const res = await runAction(() => apiFetch("/api/device/calibration", { method: "POST" }));
     if (res) showToast(`Kalibracja: ${res.message}`, "success");
 }
-
 async function configureAll() {
     await runAction(() => apiFetch("/api/device/configure-all", { method: "POST" }), "Wysłano pełną konfigurację do TIA-V110.");
 }
-
 async function setThreshold(ch) {
     const val = Number(document.getElementById(`th-input-${ch}`).value);
     await runAction(
@@ -247,7 +318,6 @@ async function setThreshold(ch) {
         `Ustawiono próg CH${ch} = ${val} V.`
     );
 }
-
 async function refreshThresholds() {
     await runAction(async () => {
         const res = await apiFetch("/api/device/thresholds?refresh=1");
@@ -257,7 +327,6 @@ async function refreshThresholds() {
         });
     }, "Odczytano progi ze sprzętu.");
 }
-
 async function setEdge(ch) {
     const val = document.getElementById(`edge-select-${ch}`).value;
     await runAction(
@@ -265,7 +334,6 @@ async function setEdge(ch) {
         `Ustawiono zbocze CH${ch} = ${val}.`
     );
 }
-
 async function setRefClk() {
     const mode = document.getElementById("cfg-refclk").value;
     await runAction(
@@ -273,7 +341,6 @@ async function setRefClk() {
         `Ustawiono zegar referencyjny: ${mode}.`
     );
 }
-
 async function setMeasModeTI() {
     const res = await runAction(() =>
         apiFetch("/api/device/measurement/mode", { method: "PUT", body: JSON.stringify({ mode: "TI" }) })
@@ -285,16 +352,11 @@ async function startMeasurement() {
     const limit = Number(document.getElementById("meas-limit").value || 0);
     const name = document.getElementById("meas-name").value.trim();
     const res = await runAction(() =>
-        apiFetch("/api/device/measurement/start", {
-            method: "POST",
-            body: JSON.stringify({ limit, name }),
-        })
+        apiFetch("/api/device/measurement/start", { method: "POST", body: JSON.stringify({ limit, name }) })
     );
     if (res && res.session) {
-        showToast(`Rozpoczęto sesję #${res.session.id} (folder: ${res.session.folder}).`, "success");
-        state.selectedSessionId = String(res.session.id);
-        await refreshSessions();
-        await plotChart(true);
+        showToast(`Rozpoczęto sesję #${res.session.id} (folder: ${res.session.folder}/).`, "success");
+        await plotView("main", true);
     }
 }
 
@@ -303,17 +365,24 @@ async function stopMeasurement() {
         const res = await apiFetch("/api/device/measurement/stop", { method: "POST" });
         showToast(res.message || "Zatrzymano pomiar.", "success");
         await refreshStatus();
-        await refreshSessions();
-        await plotChart(false);
+        await plotView("main", false);
+        if (viewState.activeView === "archive") {
+            await loadArchiveSessions();
+        }
     } catch (err) {
         showToast(err.message, "error");
     }
 }
 
+function toggleIpFields() {
+    const isStatic = document.getElementById("ip-mode").value === "Static";
+    document.getElementById("ip-static-fields").style.display = isStatic ? "flex" : "none";
+}
+
 async function fetchIp() {
     const res = await runAction(() => apiFetch("/api/device/ip"));
     if (res) {
-        document.getElementById("console-out").textContent = `getIP -> ${res.message}`;
+        document.getElementById("ip-output").textContent = `Odczytane IP: ${res.message}`;
         showToast(`IP urządzenia: ${res.message}`, "success");
     }
 }
@@ -329,14 +398,23 @@ async function setIpConfig() {
     };
     const res = await runAction(() => apiFetch("/api/device/ip", { method: "POST", body: JSON.stringify(body) }));
     if (res) {
-        document.getElementById("console-out").textContent = `setIP -> ${res.message}`;
+        document.getElementById("ip-output").textContent = `Odpowiedź setIP: ${res.message}`;
         showToast(`Ustawiono IP (${mode}).`, "success");
     }
 }
 
+async function showDeviceHelp() {
+    const res = await runAction(() => apiFetch("/api/device/help"));
+    if (res) document.getElementById("console-out").textContent = res.message;
+}
+
+async function quickRaw(cmd) {
+    document.getElementById("raw-cmd").value = cmd;
+    await sendRawCommand();
+}
+
 async function sendRawCommand() {
-    const inp = document.getElementById("raw-cmd");
-    const cmd = inp.value.trim();
+    const cmd = document.getElementById("raw-cmd").value.trim();
     if (!cmd) return;
     const res = await runAction(() =>
         apiFetch("/api/device/raw", { method: "POST", body: JSON.stringify({ command: cmd }) })
@@ -346,150 +424,143 @@ async function sendRawCommand() {
     }
 }
 
-async function showDeviceHelp() {
-    const res = await runAction(() => apiFetch("/api/device/help"));
-    if (res) {
-        document.getElementById("console-out").textContent = res.message;
-    }
-}
+// --- Wspólny silnik wykresów dla Głównego ekranu ('main') oraz Archiwum ('archive') ---
 
-// --- Sesje i wykresy ---
-
-async function refreshSessions() {
-    try {
-        const data = await apiFetch("/api/sessions?limit=50");
-        state.sessions = data.sessions || [];
-        const sel = document.getElementById("chart-session");
-        const prev = sel.value || state.selectedSessionId;
-        sel.innerHTML = `<option value="current">Bieżąca / Najnowsza sesja</option>`;
-        state.sessions.forEach((s) => {
-            const opt = document.createElement("option");
-            opt.value = String(s.id);
-            opt.textContent = `#${s.id} ${s.name} (${s.username}, ${s.sample_count} próbek, ${s.status})`;
-            sel.appendChild(opt);
-        });
-        if (Array.from(sel.options).some((o) => o.value === prev)) {
-            sel.value = prev;
-        }
-        renderSessionsTable();
-    } catch (err) {
-        console.error(err);
-    }
-}
-
-function renderSessionsTable() {
-    const tbody = document.getElementById("sessions-tbody");
-    tbody.innerHTML = "";
-    if (state.sessions.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="7" style="color:var(--muted);text-align:center;">Brak zapisanych sesji pomiarowych.</td></tr>`;
-        return;
-    }
-    state.sessions.forEach((s) => {
-        const tr = document.createElement("tr");
-        const started = s.started_at ? new Date(s.started_at).toLocaleString() : "-";
-        tr.innerHTML = `
-            <td>#${s.id}</td>
-            <td><strong>${escapeHtml(s.name)}</strong></td>
-            <td>${escapeHtml(s.username)} <span style="color:var(--muted);font-size:0.78rem">(${escapeHtml(s.folder)}/)</span></td>
-            <td>[${(s.active_channels || []).join(", ")}]</td>
-            <td>${s.sample_count}</td>
-            <td><span class="pill ${s.status === "running" ? "warn" : "ok"}">${s.status}</span></td>
-            <td>${started}</td>
-            <td>
-                <button class="sm" onclick="selectSessionForChart(${s.id})">Wykres</button>
-                <a class="btn sm" href="/api/sessions/${s.id}/export">CSV</a>
-                ${s.status !== "running" ? `<button class="sm danger" onclick="deleteSession(${s.id})">Usuń</button>` : ""}
-            </td>
-        `;
-        tbody.appendChild(tr);
+function setChartMode(ctx, mode) {
+    viewState[ctx].chartMode = mode;
+    ["diff", "channel", "tie", "mtie", "tdev"].forEach((m) => {
+        const btn = document.getElementById(`${ctx}-tab-${m}`);
+        if (btn) btn.classList.toggle("active", m === mode);
     });
+    const isStab = ["tie", "mtie", "tdev"].includes(mode);
+    document.getElementById(`${ctx}-ctrl-diff`).style.display = mode === "diff" ? "flex" : "none";
+    document.getElementById(`${ctx}-ctrl-channel`).style.display = mode === "channel" ? "flex" : "none";
+    document.getElementById(`${ctx}-ctrl-stability`).style.display = isStab ? "flex" : "none";
+    document.getElementById(`${ctx}-stab-grid-wrap`).style.display = (mode === "mtie" || mode === "tdev") ? "inline-flex" : "none";
+    document.getElementById(`${ctx}-btn-csv-stability`).style.display = isStab ? "inline-flex" : "none";
+    plotView(ctx, true);
 }
 
-function escapeHtml(str) {
-    return String(str || "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+function onStabilitySourceChange(ctx) {
+    const src = document.getElementById(`${ctx}-stab-source`).value;
+    document.getElementById(`${ctx}-stab-ch2-wrap`).style.display = src === "pair" ? "inline" : "none";
+    plotView(ctx, true);
 }
 
-async function deleteSession(id) {
-    if (!confirm(`Czy na pewno usunąć sesję #${id} z bazy SQLite?`)) return;
-    try {
-        await apiFetch(`/api/sessions/${id}`, { method: "DELETE" });
-        showToast(`Usunięto sesję #${id}.`, "success");
-        await refreshSessions();
-    } catch (err) {
-        showToast(err.message, "error");
-    }
+function onTau0ModeChange(ctx) {
+    const mode = document.getElementById(`${ctx}-stab-tau0-mode`).value;
+    document.getElementById(`${ctx}-stab-tau0-val`).style.display = mode === "manual" ? "inline-block" : "none";
+    plotView(ctx, true);
 }
 
-function selectSessionForChart(id) {
-    const sel = document.getElementById("chart-session");
-    sel.value = String(id);
-    state.selectedSessionId = String(id);
-    plotChart(true);
-    document.getElementById("charts-card").scrollIntoView({ behavior: "smooth" });
-}
-
-function switchChartTab(mode) {
-    state.chartMode = mode;
-    document.getElementById("tab-diff").classList.toggle("active", mode === "diff");
-    document.getElementById("tab-channel").classList.toggle("active", mode === "channel");
-    document.getElementById("diff-controls").style.display = mode === "diff" ? "flex" : "none";
-    document.getElementById("channel-controls").style.display = mode === "channel" ? "flex" : "none";
-    plotChart(true);
-}
-
-function renderPairsEditor() {
-    const channels = state.status ? state.status.available_channels : [1, 2, 3, 4, 5, 6];
-    const container = document.getElementById("pairs-list");
+function renderPairsEditor(ctx) {
+    const channels = viewState.status ? viewState.status.available_channels : [1, 2, 3, 4, 5, 6];
+    const container = document.getElementById(`${ctx}-pairs-list`);
+    if (!container) return;
     container.innerHTML = "";
-    state.pairs.forEach((pair) => {
+    const pairs = viewState[ctx].pairs;
+    pairs.forEach((pair) => {
         const optsA = channels.map((c) => `<option value="${c}" ${c === pair.a ? "selected" : ""}>CH${c}</option>`).join("");
         const optsB = channels.map((c) => `<option value="${c}" ${c === pair.b ? "selected" : ""}>CH${c}</option>`).join("");
         const el = document.createElement("div");
         el.className = "pair-item";
         el.innerHTML = `
-            <select onchange="updatePair(${pair.id}, 'a', Number(this.value))">${optsA}</select>
+            <select onchange="updatePair('${ctx}', ${pair.id}, 'a', Number(this.value))">${optsA}</select>
             <span>−</span>
-            <select onchange="updatePair(${pair.id}, 'b', Number(this.value))">${optsB}</select>
+            <select onchange="updatePair('${ctx}', ${pair.id}, 'b', Number(this.value))">${optsB}</select>
             <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;color:var(--text);">
-                <input type="checkbox" ${pair.subtractMean ? "checked" : ""} onchange="updatePair(${pair.id}, 'subtractMean', this.checked)">
+                <input type="checkbox" ${pair.subtractMean ? "checked" : ""} onchange="updatePair('${ctx}', ${pair.id}, 'subtractMean', this.checked)">
                 Odejmij średnią
             </label>
-            ${state.pairs.length > 1 ? `<button class="sm danger" onclick="removePair(${pair.id})">×</button>` : ""}
+            ${pairs.length > 1 ? `<button class="sm danger" onclick="removePair('${ctx}', ${pair.id})">×</button>` : ""}
         `;
         container.appendChild(el);
     });
 }
 
-function addPair() {
-    const channels = state.status ? state.status.available_channels : [1, 2, 3, 4, 5, 6];
-    state.pairs.push({ id: state.nextPairId++, a: channels[0], b: channels[1] || channels[0], subtractMean: false });
-    renderPairsEditor();
+function addPair(ctx) {
+    const channels = viewState.status ? viewState.status.available_channels : [1, 2, 3, 4, 5, 6];
+    viewState[ctx].pairs.push({
+        id: viewState[ctx].nextPairId++,
+        a: channels[0],
+        b: channels[1] || channels[0],
+        subtractMean: false,
+    });
+    renderPairsEditor(ctx);
 }
 
-function removePair(id) {
-    state.pairs = state.pairs.filter((p) => p.id !== id);
-    renderPairsEditor();
-    plotChart(true);
+function removePair(ctx, id) {
+    viewState[ctx].pairs = viewState[ctx].pairs.filter((p) => p.id !== id);
+    renderPairsEditor(ctx);
+    plotView(ctx, true);
 }
 
-function updatePair(id, key, val) {
-    const pair = state.pairs.find((p) => p.id === id);
+function updatePair(ctx, id, key, val) {
+    const pair = viewState[ctx].pairs.find((p) => p.id === id);
     if (pair) pair[key] = val;
-    plotChart(true);
+    plotView(ctx, true);
 }
 
-async function plotChart(resetZoom = false) {
-    const sessionId = document.getElementById("chart-session").value || "current";
-    const limit = Number(document.getElementById("chart-limit").value || 500);
-    const statsBar = document.getElementById("stats-bar");
+function _buildStabilityQuery(ctx) {
+    const sessionId = ctx === "main" ? "current" : String(viewState.selectedArchiveId || "");
+    const limit = Number(document.getElementById(`${ctx}-limit`).value || 500);
+    const windowSec = ctx === "main" ? Number(document.getElementById("main-window").value || 0) : 0;
+    const source = document.getElementById(`${ctx}-stab-source`).value;
+    const ch1 = document.getElementById(`${ctx}-stab-ch1`).value;
+    const ch2 = document.getElementById(`${ctx}-stab-ch2`).value;
+    const tau0Mode = document.getElementById(`${ctx}-stab-tau0-mode`).value;
+    const tau0 = tau0Mode === "manual" ? document.getElementById(`${ctx}-stab-tau0-val`).value : "auto";
+    const removeDrift = document.getElementById(`${ctx}-stab-drift`).checked ? 1 : 0;
+    const grid = document.getElementById(`${ctx}-stab-grid`).value;
+    const mask = document.getElementById(`${ctx}-stab-mask`).value;
+
+    const params = new URLSearchParams({
+        mode: source,
+        input1: ch1,
+        session_id: sessionId,
+        limit: String(limit),
+        tau0,
+        remove_drift: String(removeDrift),
+        grid,
+        mask,
+    });
+    if (source === "pair") params.set("input2", ch2);
+    if (windowSec > 0) params.set("window_sec", String(windowSec));
+    return params;
+}
+
+function exportStabilityCsv(ctx) {
+    const mode = viewState[ctx].chartMode;
+    const params = _buildStabilityQuery(ctx);
+    params.set("section", mode === "tie" ? "tie" : "mtie_tdev");
+    window.location.href = `/api/data/stability/export?${params.toString()}`;
+}
+
+function exportChartPng(ctx) {
+    const mode = viewState[ctx].chartMode;
+    const sid = ctx === "archive" ? (viewState.selectedArchiveId || "archiwum") : "biezaca";
+    charts[ctx].exportPng(`tdc_${sid}_${mode}.png`);
+}
+
+async function plotView(ctx, resetZoom = false) {
+    const chart = charts[ctx];
+    if (!chart) return;
+    if (ctx === "archive" && !viewState.selectedArchiveId) return;
+
+    const sessionId = ctx === "main" ? "current" : String(viewState.selectedArchiveId);
+    const limit = Number(document.getElementById(`${ctx}-limit`).value || 500);
+    const windowSec = ctx === "main" ? Number(document.getElementById("main-window").value || 0) : 0;
+    const windowQs = windowSec > 0 ? `&window_sec=${windowSec}` : "";
+    const mode = viewState[ctx].chartMode;
+    const statsBar = document.getElementById(`${ctx}-stats-bar`);
     statsBar.innerHTML = "";
 
     try {
-        if (state.chartMode === "diff") {
+        if (mode === "diff") {
             const series = [];
-            for (let i = 0; i < state.pairs.length; i++) {
-                const p = state.pairs[i];
-                const url = `/api/data/difference?input1=${p.a}&input2=${p.b}&session_id=${encodeURIComponent(sessionId)}&limit=${limit}&subtract_mean=${p.subtractMean ? 1 : 0}`;
+            for (let i = 0; i < viewState[ctx].pairs.length; i++) {
+                const p = viewState[ctx].pairs[i];
+                const url = `/api/data/difference?input1=${p.a}&input2=${p.b}&session_id=${encodeURIComponent(sessionId)}&limit=${limit}&subtract_mean=${p.subtractMean ? 1 : 0}${windowQs}`;
                 const data = await apiFetch(url);
                 const color = PALETTE[i % PALETTE.length];
                 const label = `CH${p.a} − CH${p.b}` + (p.subtractMean ? " (bez średniej)" : "");
@@ -501,32 +572,44 @@ async function plotChart(resetZoom = false) {
                     points: (data.points || []).map((pt) => ({
                         x: pt.index,
                         y: pt.plot_value_ns,
-                        meta: { exact: pt.diff_ns, timestamp: pt.timestamp },
+                        meta: { xTitle: "Próbka", exact: formatDecimalString(pt.diff_ns, 6), timestamp: pt.timestamp },
                     })),
                 });
-
                 if (data.count > 0) {
                     const chip = document.createElement("div");
                     chip.className = "stat-chip";
                     chip.innerHTML = `<span style="color:${color};font-weight:700;">CH${p.a}−CH${p.b}</span>: `
                         + `N=<strong>${data.count}</strong> | `
-                        + `Średnia=<strong>${Number(data.mean_float).toFixed(4)} ns</strong> | `
+                        + `Średnia=<strong>${formatDecimalString(data.mean_ns, 4)} ns</strong> | `
                         + `Std=<strong>${Number(data.std_ns).toFixed(4)} ns</strong>`;
                     statsBar.appendChild(chip);
                 }
             }
-            state.chart.setData(series, {
+            chart.setData(series, {
                 yLabel: "Różnica czasu [ns]",
                 xLabel: "Numer pary próbek",
+                xUnit: "",
+                yUnit: "ns",
+                xScale: "linear",
+                yScale: "linear",
                 resetZoom,
             });
-        } else {
-            const detrend = document.getElementById("chk-detrend").checked;
-            const channels = state.status ? state.status.active_channels : [1, 2];
+            return;
+        }
+
+        if (mode === "channel") {
+            const detrend = document.getElementById(`${ctx}-chk-detrend`).checked;
+            let channels = viewState.status ? viewState.status.active_channels : [1, 2];
+            if (ctx === "archive") {
+                const sObj = viewState.archiveSessions.find((s) => s.id === viewState.selectedArchiveId);
+                if (sObj && sObj.active_channels && sObj.active_channels.length) {
+                    channels = sObj.active_channels;
+                }
+            }
             const series = [];
             for (let i = 0; i < channels.length; i++) {
                 const ch = channels[i];
-                const url = `/api/data/channel/${ch}?session_id=${encodeURIComponent(sessionId)}&limit=${limit}&detrend=${detrend ? 1 : 0}`;
+                const url = `/api/data/channel/${ch}?session_id=${encodeURIComponent(sessionId)}&limit=${limit}&detrend=${detrend ? 1 : 0}${windowQs}`;
                 const data = await apiFetch(url);
                 const color = PALETTE[i % PALETTE.length];
                 series.push({
@@ -536,7 +619,11 @@ async function plotChart(resetZoom = false) {
                     points: (data.data || []).map((pt, idx) => ({
                         x: pt.index || idx + 1,
                         y: detrend ? pt.detrended_float : pt.value_ns,
-                        meta: { exact: detrend ? pt.detrended_ns : pt.parsed_value, timestamp: pt.timestamp },
+                        meta: {
+                            xTitle: "Próbka",
+                            exact: formatDecimalString(detrend ? pt.detrended_ns : pt.parsed_value, 6),
+                            timestamp: pt.timestamp,
+                        },
                     })),
                 });
                 if (data.count > 0) {
@@ -546,9 +633,153 @@ async function plotChart(resetZoom = false) {
                     statsBar.appendChild(chip);
                 }
             }
-            state.chart.setData(series, {
+            chart.setData(series, {
                 yLabel: detrend ? "Odchylenie po detrendingu [ns]" : "Znacznik czasu [ns]",
                 xLabel: "Numer próbki",
+                xUnit: "",
+                yUnit: "ns",
+                xScale: "linear",
+                yScale: "linear",
+                resetZoom,
+            });
+            return;
+        }
+
+        // Tryby metrologiczne: TIE, MTIE, TDEV
+        const params = _buildStabilityQuery(ctx);
+        const data = await apiFetch(`/api/data/stability?${params.toString()}`);
+        const srcLabel = data.mode === "pair" ? `CH${data.input1} − CH${data.input2}` : `CH${data.input1}`;
+
+        if (mode === "tie") {
+            const tie = data.tie;
+            if (tie.count > 0) {
+                statsBar.innerHTML = `
+                    <div class="stat-chip">Źródło: <strong>${srcLabel}</strong></div>
+                    <div class="stat-chip">Próbek: <strong>${tie.count}</strong> (τ₀=${data.tau0_s} s)</div>
+                    <div class="stat-chip">Peak-to-Peak: <strong>${formatDecimalString(tie.peak_to_peak_ns, 4)} ns</strong></div>
+                    <div class="stat-chip">RMS: <strong>${formatDecimalString(tie.rms_ns, 4)} ns</strong></div>
+                    ${tie.slope_ns_per_s ? `<div class="stat-chip">Usunięty dryft: <strong>${formatDecimalString(tie.slope_ns_per_s, 6)} ns/s</strong></div>` : ""}
+                `;
+            }
+            chart.setData(
+                [
+                    {
+                        id: "tie-series",
+                        name: `TIE (${srcLabel})${data.remove_drift ? " [bez dryftu]" : ""}`,
+                        color: "#38bdf8",
+                        points: (tie.points || []).map((pt) => ({
+                            x: pt.t_s,
+                            y: pt.value_ns,
+                            meta: { xTitle: "Czas t", exact: formatDecimalString(pt.tie_ns, 6), timestamp: pt.timestamp },
+                        })),
+                    },
+                ],
+                {
+                    xLabel: "Czas t [s]",
+                    yLabel: "TIE [ns]",
+                    xUnit: "s",
+                    yUnit: "ns",
+                    xScale: "linear",
+                    yScale: "linear",
+                    emptyMessage: "Za mało danych do obliczenia TIE.",
+                    resetZoom,
+                }
+            );
+            return;
+        }
+
+        if (mode === "mtie") {
+            const mtiePts = (data.mtie || []).filter((p) => p.value_ns > 0 && p.tau_s > 0);
+            const series = [
+                {
+                    id: "mtie-series",
+                    name: `MTIE (${srcLabel})`,
+                    color: "#22c55e",
+                    points: mtiePts.map((pt) => ({
+                        x: pt.tau_s,
+                        y: pt.value_ns,
+                        meta: { xTitle: "Okno τ", exact: formatDecimalString(pt.mtie_ns, 6) },
+                    })),
+                },
+            ];
+            if (data.masks && data.masks.mtie && data.masks.mtie.points.length > 0) {
+                series.push({
+                    id: "mtie-mask",
+                    name: data.masks.mtie.label,
+                    color: "#ef4444",
+                    dashed: true,
+                    points: data.masks.mtie.points.map((pt) => ({
+                        x: pt.tau_s,
+                        y: pt.limit_ns,
+                        meta: { xTitle: "Okno τ" },
+                    })),
+                });
+            }
+            if (mtiePts.length > 0) {
+                const maxMtie = mtiePts[mtiePts.length - 1];
+                statsBar.innerHTML = `
+                    <div class="stat-chip">Źródło: <strong>${srcLabel}</strong></div>
+                    <div class="stat-chip">Próbek: <strong>${data.sample_count}</strong> (τ₀=${data.tau0_s} s)</div>
+                    <div class="stat-chip">MTIE max (τ=${maxMtie.tau_s}s): <strong>${formatDecimalString(maxMtie.mtie_ns, 4)} ns</strong></div>
+                `;
+            }
+            chart.setData(series, {
+                xLabel: "Interwał obserwacji τ [s] (skala log)",
+                yLabel: "MTIE(τ) [ns] (skala log)",
+                xUnit: "s",
+                yUnit: "ns",
+                xScale: "log",
+                yScale: "log",
+                emptyMessage: "Wymagane min. 2 próbki o niezerowym rozrzucie do wykresu MTIE (log-log).",
+                resetZoom,
+            });
+            return;
+        }
+
+        if (mode === "tdev") {
+            const tdevPts = (data.tdev || []).filter((p) => p.value_ns > 0 && p.tau_s > 0);
+            const series = [
+                {
+                    id: "tdev-series",
+                    name: `TDEV (${srcLabel})`,
+                    color: "#f59e0b",
+                    points: tdevPts.map((pt) => ({
+                        x: pt.tau_s,
+                        y: pt.value_ns,
+                        meta: { xTitle: "Okno τ", exact: formatDecimalString(pt.tdev_ns, 6) },
+                    })),
+                },
+            ];
+            if (data.masks && data.masks.tdev && data.masks.tdev.points.length > 0) {
+                series.push({
+                    id: "tdev-mask",
+                    name: data.masks.tdev.label,
+                    color: "#ef4444",
+                    dashed: true,
+                    points: data.masks.tdev.points.map((pt) => ({
+                        x: pt.tau_s,
+                        y: pt.limit_ns,
+                        meta: { xTitle: "Okno τ" },
+                    })),
+                });
+            }
+            if (tdevPts.length > 0) {
+                const minTdev = tdevPts.reduce((a, b) => (a.value_ns < b.value_ns ? a : b));
+                statsBar.innerHTML = `
+                    <div class="stat-chip">Źródło: <strong>${srcLabel}</strong></div>
+                    <div class="stat-chip">Próbek: <strong>${data.sample_count}</strong> (τ₀=${data.tau0_s} s)</div>
+                    <div class="stat-chip">Punktów τ: <strong>${tdevPts.length}</strong></div>
+                    <div class="stat-chip">Min TDEV (τ=${minTdev.tau_s}s): <strong>${formatDecimalString(minTdev.tdev_ns, 4)} ns</strong></div>
+                `;
+            }
+            chart.setData(series, {
+                xLabel: "Interwał uśredniania τ [s] (skala log)",
+                yLabel: "TDEV(τ) [ns] (skala log)",
+                xUnit: "s",
+                yUnit: "ns",
+                xScale: "log",
+                yScale: "log",
+                emptyMessage: "Wymagane min. 4 próbki do obliczenia TDEV (N >= 3n + 1).",
                 resetZoom,
             });
         }
@@ -559,41 +790,204 @@ async function plotChart(resetZoom = false) {
 
 function toggleAutoUpdate() {
     const btn = document.getElementById("btn-auto-update");
-    if (state.autoUpdateTimer) {
-        clearInterval(state.autoUpdateTimer);
-        state.autoUpdateTimer = null;
+    if (viewState.autoUpdateTimer) {
+        clearInterval(viewState.autoUpdateTimer);
+        viewState.autoUpdateTimer = null;
         btn.textContent = "Start Auto-odświeżanie";
         btn.classList.remove("primary");
     } else {
-        plotChart(false);
-        state.autoUpdateTimer = setInterval(() => {
-            plotChart(false);
-            refreshSessions();
+        plotView("main", false);
+        viewState.autoUpdateTimer = setInterval(() => {
+            if (viewState.activeView === "main") {
+                plotView("main", false);
+            }
         }, 2000);
         btn.textContent = "Stop Auto-odświeżanie";
         btn.classList.add("primary");
     }
 }
 
-function toggleIpFields() {
-    const isStatic = document.getElementById("ip-mode").value === "Static";
-    document.getElementById("ip-static-fields").style.display = isStatic ? "flex" : "none";
+// --- Zakładka ARCHIWUM: filtry, tabela, podgląd na ekranie i pobieranie ---
+
+async function loadUsersFilter() {
+    try {
+        const data = await apiFetch("/api/users");
+        const sel = document.getElementById("flt-user");
+        sel.innerHTML = `<option value="">Wszyscy</option>`;
+        (data.users || []).forEach((u) => {
+            const opt = document.createElement("option");
+            opt.value = u;
+            opt.textContent = u;
+            sel.appendChild(opt);
+        });
+    } catch (err) {
+        console.error(err);
+    }
 }
 
+function clearArchiveFilters() {
+    document.getElementById("flt-user").value = "";
+    document.getElementById("flt-search").value = "";
+    document.getElementById("flt-status").value = "";
+    document.getElementById("flt-channel").value = "";
+    document.getElementById("flt-from").value = "";
+    document.getElementById("flt-to").value = "";
+    loadArchiveSessions();
+}
+
+async function loadArchiveSessions() {
+    const params = new URLSearchParams({ limit: "200" });
+    const u = document.getElementById("flt-user").value;
+    const s = document.getElementById("flt-search").value.trim();
+    const st = document.getElementById("flt-status").value;
+    const ch = document.getElementById("flt-channel").value;
+    const df = document.getElementById("flt-from").value;
+    const dt = document.getElementById("flt-to").value;
+
+    if (u) params.set("username", u);
+    if (s) params.set("search", s);
+    if (st) params.set("status", st);
+    if (ch) params.set("channel", ch);
+    if (df) params.set("date_from", df);
+    if (dt) params.set("date_to", dt);
+
+    try {
+        const data = await apiFetch(`/api/sessions?${params.toString()}`);
+        viewState.archiveSessions = data.sessions || [];
+        document.getElementById("archive-count-badge").textContent =
+            `Znaleziono sesji: ${viewState.archiveSessions.length}`;
+        renderArchiveTable();
+    } catch (err) {
+        showToast(err.message, "error");
+    }
+}
+
+function renderArchiveTable() {
+    const tbody = document.getElementById("archive-tbody");
+    tbody.innerHTML = "";
+    if (viewState.archiveSessions.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="8" style="color:var(--muted);text-align:center;">Brak sesji pasujących do wybranych filtrów.</td></tr>`;
+        return;
+    }
+    viewState.archiveSessions.forEach((s) => {
+        const tr = document.createElement("tr");
+        if (s.id === viewState.selectedArchiveId) tr.className = "selected-row";
+        const started = s.started_at ? new Date(s.started_at).toLocaleString() : "-";
+        tr.innerHTML = `
+            <td>#${s.id}</td>
+            <td><strong>${escapeHtml(s.name)}</strong></td>
+            <td>${escapeHtml(s.username)} <span style="color:var(--muted);font-size:0.76rem">(${escapeHtml(s.folder)}/)</span></td>
+            <td>[${(s.active_channels || []).join(", ")}]</td>
+            <td>${s.sample_count}</td>
+            <td><span class="pill ${s.status === "running" ? "warn" : (s.status === "error" ? "err" : "ok")}">${s.status}</span></td>
+            <td>${started}</td>
+            <td>
+                <button class="sm primary" onclick="openArchiveSession(${s.id})">Podgląd</button>
+                <a class="btn sm" href="/api/sessions/${s.id}/export">CSV</a>
+                ${s.status !== "running" ? `<button class="sm danger" onclick="deleteSession(${s.id})">Usuń</button>` : ""}
+            </td>
+        `;
+        tbody.appendChild(tr);
+    });
+}
+
+async function openArchiveSession(sessionId) {
+    try {
+        const data = await apiFetch(`/api/sessions/${sessionId}`);
+        const s = data.session;
+        viewState.selectedArchiveId = s.id;
+        renderArchiveTable();
+
+        const card = document.getElementById("archive-detail-card");
+        card.style.display = "block";
+        document.getElementById("archive-detail-title").textContent = `Sesja #${s.id}: ${s.name}`;
+
+        // Przyciski pobierania CSV (cała sesja + per kanał)
+        const dlWrap = document.getElementById("archive-downloads");
+        const chButtons = (s.active_channels || []).map(
+            (ch) => `<a class="btn sm" href="/api/sessions/${s.id}/export?channel=${ch}">CSV CH${ch}</a>`
+        ).join("");
+        dlWrap.innerHTML = `
+            <a class="btn sm primary" href="/api/sessions/${s.id}/export">Pobierz pełny CSV</a>
+            ${chButtons}
+        `;
+
+        // Metadane sesji
+        const started = s.started_at ? new Date(s.started_at).toLocaleString() : "-";
+        const stopped = s.stopped_at ? new Date(s.stopped_at).toLocaleString() : "w trakcie";
+        document.getElementById("archive-meta-bar").innerHTML = `
+            <div class="stat-chip">Użytkownik: <strong>${escapeHtml(s.username)}</strong> (folder: ${escapeHtml(s.folder)}/)</div>
+            <div class="stat-chip">Status: <strong>${s.status}</strong></div>
+            <div class="stat-chip">Próbki: <strong>${s.sample_count}</strong></div>
+            <div class="stat-chip">Kanały: <strong>[${(s.active_channels || []).join(", ")}]</strong></div>
+            <div class="stat-chip">Start: <strong>${started}</strong></div>
+            <div class="stat-chip">Stop: <strong>${stopped}</strong></div>
+        `;
+
+        // Oryginalne pliki TXT z folderu użytkownika
+        const txtWrap = document.getElementById("archive-txt-files");
+        const files = s.txt_files || [];
+        if (files.length > 0) {
+            txtWrap.innerHTML = `<span style="font-size:0.82rem;color:var(--muted);align-self:center;">Pliki TXT:</span>`
+                + files.map((f) =>
+                    `<a class="btn sm" href="/api/sessions/${s.id}/files/${encodeURIComponent(f.filename)}">${escapeHtml(f.filename)} (${f.size_bytes} B)</a>`
+                ).join("");
+        } else {
+            txtWrap.innerHTML = "";
+        }
+
+        // Dopasuj kanały w kontrolkach wykresu Archiwum do kanałów sesji
+        const avail = viewState.status ? viewState.status.available_channels : [1, 2, 3, 4, 5, 6];
+        populateStabilityChannelSelects("archive", avail, s.active_channels);
+        if (s.active_channels && s.active_channels.length >= 2) {
+            viewState.archive.pairs = [{ id: 1, a: s.active_channels[0], b: s.active_channels[1], subtractMean: false }];
+            renderPairsEditor("archive");
+        }
+
+        charts.archive.resize();
+        await plotView("archive", true);
+        card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    } catch (err) {
+        showToast(err.message, "error");
+    }
+}
+
+async function deleteSession(id) {
+    if (!confirm(`Czy na pewno usunąć sesję #${id} z bazy SQLite?`)) return;
+    try {
+        await apiFetch(`/api/sessions/${id}`, { method: "DELETE" });
+        showToast(`Usunięto sesję #${id}.`, "success");
+        if (viewState.selectedArchiveId === id) {
+            viewState.selectedArchiveId = null;
+            document.getElementById("archive-detail-card").style.display = "none";
+        }
+        await loadArchiveSessions();
+    } catch (err) {
+        showToast(err.message, "error");
+    }
+}
+
+// --- Inicjalizacja ---
+
 window.addEventListener("DOMContentLoaded", async () => {
-    state.chart = new TDCChart(
-        document.getElementById("tdc-chart"),
-        document.getElementById("chart-tooltip"),
-        document.getElementById("chart-legend")
+    charts.main = new TDCChart(
+        document.getElementById("main-chart"),
+        document.getElementById("main-tooltip"),
+        document.getElementById("main-legend")
+    );
+    charts.archive = new TDCChart(
+        document.getElementById("archive-chart"),
+        document.getElementById("archive-tooltip"),
+        document.getElementById("archive-legend")
     );
 
     document.getElementById("port-suggestions").addEventListener("change", (e) => {
         if (e.target.value) document.getElementById("cfg-port").value = e.target.value;
     });
 
+    await loadUsersFilter();
     await refreshStatus();
-    await refreshSessions();
-    await plotChart(true);
+    await plotView("main", true);
 
     setInterval(refreshStatus, 1500);
 });

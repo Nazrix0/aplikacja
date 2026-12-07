@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 from collections import deque
-from decimal import Decimal
+from decimal import Decimal, localcontext
 import random
 import threading
 import time
 from typing import Deque, Dict, List, Optional
 
 from core.device import BaseTDCDevice
-from core.parser import CLOCK_FACTOR, FINE_DIVISOR, MAX_TS_CNT
+from core.parser import CLOCK_FACTOR, DECIMAL_PREC, FINE_DIVISOR, MAX_TS_CNT
 
 
 class MockTDCDevice(BaseTDCDevice):
@@ -89,32 +89,37 @@ class MockTDCDevice(BaseTDCDevice):
             thread.join(timeout=1.5)
         self._gen_thread = None
 
-    def _ns_to_ts(self, ns_value: float) -> tuple[int, int]:
-        """Odwrotność formuły TIA-V110: ns -> (ts_cnt, ts_fine)."""
-        ticks = Decimal(str(ns_value)) / CLOCK_FACTOR
-        coarse = int(ticks) % (MAX_TS_CNT + 1)
-        frac = ticks - int(ticks)
-        fine = max(0, min(int(frac * FINE_DIVISOR), (2 ** 14) - 1))
-        return coarse, fine
+    def _ns_to_ts(self, ns_value: Decimal) -> tuple[int, int]:
+        """Odwrotność formuły TIA-V110 w pełnej precyzji Decimal: ns -> (ts_cnt, ts_fine)."""
+        with localcontext() as ctx:
+            ctx.prec = DECIMAL_PREC
+            ticks = ns_value / CLOCK_FACTOR
+            coarse = int(ticks) % (MAX_TS_CNT + 1)
+            frac = ticks - int(ticks)
+            fine = max(0, min(int(frac * FINE_DIVISOR), (2 ** 14) - 1))
+            return coarse, fine
 
     def _generate_pulse_batch(self) -> None:
         with self._lock:
             if not self._measuring:
                 return
             self._tick_index += 1
-            base_ns = self._tick_index * 1_000_000_000.0
-            for ch in self.active_channels:
-                if self._sample_limit > 0 and self._generated_total >= self._sample_limit:
-                    self._measuring = False
-                    return
-                self._event_counters[ch] = self._event_counters.get(ch, 0) + 1
-                jitter_ns = self._rng.gauss(0.0, 0.08)
-                drift_ns = self._tick_index * 0.005 * ch
-                ts_ns = base_ns + self._channel_offsets_ns.get(ch, 0.0) + drift_ns + jitter_ns
-                ts_cnt, ts_fine = self._ns_to_ts(ts_ns)
-                frame = f"{ch:02X} {self._event_counters[ch]:08X} {ts_cnt:012X} {ts_fine:04X}"
-                self._buffer.append(frame)
-                self._generated_total += 1
+            with localcontext() as ctx:
+                ctx.prec = DECIMAL_PREC
+                base_ns = Decimal(self._tick_index) * Decimal("1000000000")
+                for ch in self.active_channels:
+                    if self._sample_limit > 0 and self._generated_total >= self._sample_limit:
+                        self._measuring = False
+                        return
+                    self._event_counters[ch] = self._event_counters.get(ch, 0) + 1
+                    jitter_ns = Decimal(f"{self._rng.gauss(0.0, 0.08):.6f}")
+                    drift_ns = Decimal(self._tick_index) * Decimal("0.005") * Decimal(ch)
+                    offset_ns = Decimal(str(self._channel_offsets_ns.get(ch, 0.0)))
+                    ts_ns = base_ns + offset_ns + drift_ns + jitter_ns
+                    ts_cnt, ts_fine = self._ns_to_ts(ts_ns)
+                    frame = f"{ch:02X} {self._event_counters[ch]:08X} {ts_cnt:012X} {ts_fine:04X}"
+                    self._buffer.append(frame)
+                    self._generated_total += 1
 
     def _generator_loop(self) -> None:
         while not self._stop_event.is_set():

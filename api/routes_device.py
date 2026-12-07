@@ -86,6 +86,8 @@ def device_config():
         patch.setdefault("measurement", {})["read_interval"] = float(body["read_interval"])
     if "detrend_period_ns" in body:
         patch.setdefault("measurement", {})["detrend_period_ns"] = int(body["detrend_period_ns"])
+    if "data_cnt_command" in body and str(body["data_cnt_command"]).strip():
+        patch.setdefault("device", {})["data_cnt_command"] = str(body["data_cnt_command"]).strip()
 
     if not patch:
         return jsonify({"error": "Brak parametrów do aktualizacji."}), 400

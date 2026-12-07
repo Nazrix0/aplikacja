@@ -1,7 +1,7 @@
 /**
  * Lekki, 100% offline interaktywny silnik wykresów na HTML5 Canvas dla danych TDC (ns).
- * Obsługuje: wiele serii, przerywaną linię średniej, najeżdżanie z dokładnym tooltipem,
- * zoom prostokątem (przeciągnięcie myszką), zoom kółkiem, reset (podwójne kliknięcie) i legendę.
+ * Obsługuje: skale liniowe i log-log (dla MTIE / TDEV), wiele serii, linie przerywane (średnia i maski ITU-T),
+ * tooltip z dokładnymi wartościami Decimal, zoom prostokątem i kółkiem, reset oraz eksport PNG.
  */
 class TDCChart {
     constructor(canvasEl, tooltipEl, legendEl) {
@@ -10,23 +10,28 @@ class TDCChart {
         this.tooltip = tooltipEl;
         this.legendEl = legendEl;
 
-        this.series = []; // { id, name, color, points: [{x, y, meta}], mean?: number, hidden?: bool }
+        this.series = []; // { id, name, color, points: [{x, y, meta}], mean?: number, dashed?: bool, hidden?: bool }
         this.yLabel = "Wartość [ns]";
         this.xLabel = "Numer próbki";
+        this.xUnit = "";
+        this.yUnit = "ns";
+        this.xScale = "linear"; // 'linear' | 'log'
+        this.yScale = "linear"; // 'linear' | 'log'
+        this.emptyMessage = "Brak danych pomiarowych do wyświetlenia.";
 
-        this.zoom = null; // { xMin, xMax, yMin, yMax }
+        this.zoom = null; // w przestrzeni przetransformowanej (linear lub log10)
         this.dragStart = null;
         this.dragCurrent = null;
         this.hoverPoint = null;
 
         this.pad = { top: 22, right: 24, bottom: 44, left: 96 };
         this._bindEvents();
-        this._resize();
+        this.resize();
     }
 
     _bindEvents() {
         window.addEventListener("resize", () => {
-            this._resize();
+            this.resize();
             this.render();
         });
 
@@ -63,7 +68,7 @@ class TDCChart {
 
         this.canvas.addEventListener("mouseleave", () => {
             this.hoverPoint = null;
-            this.tooltip.style.display = "none";
+            if (this.tooltip) this.tooltip.style.display = "none";
             this.render();
         });
 
@@ -98,8 +103,10 @@ class TDCChart {
         }, { passive: false });
     }
 
-    _resize() {
+    resize() {
+        if (!this.canvas || !this.canvas.parentElement) return;
         const rect = this.canvas.parentElement.getBoundingClientRect();
+        if (rect.width < 10 || rect.height < 10) return;
         const dpr = window.devicePixelRatio || 1;
         this.width = Math.max(300, rect.width);
         this.height = Math.max(240, rect.height);
@@ -112,8 +119,8 @@ class TDCChart {
         return {
             left: this.pad.left,
             top: this.pad.top,
-            w: Math.max(10, this.width - this.pad.left - this.pad.right),
-            h: Math.max(10, this.height - this.pad.top - this.pad.bottom),
+            w: Math.max(10, (this.width || 600) - this.pad.left - this.pad.right),
+            h: Math.max(10, (this.height || 400) - this.pad.top - this.pad.bottom),
         };
     }
 
@@ -127,6 +134,20 @@ class TDCChart {
         return { x: e.clientX - rect.left, y: e.clientY - rect.top };
     }
 
+    _tx(v) {
+        if (this.xScale === "log") {
+            return v > 0 ? Math.log10(v) : NaN;
+        }
+        return v;
+    }
+
+    _ty(v) {
+        if (this.yScale === "log") {
+            return v > 0 ? Math.log10(v) : NaN;
+        }
+        return v;
+    }
+
     setData(seriesList, options = {}) {
         const prevHidden = {};
         this.series.forEach((s) => { prevHidden[s.id] = !!s.hidden; });
@@ -134,9 +155,15 @@ class TDCChart {
             ...s,
             hidden: prevHidden[s.id] || false,
         }));
-        if (options.yLabel) this.yLabel = options.yLabel;
-        if (options.xLabel) this.xLabel = options.xLabel;
+        if (options.yLabel !== undefined) this.yLabel = options.yLabel;
+        if (options.xLabel !== undefined) this.xLabel = options.xLabel;
+        if (options.xUnit !== undefined) this.xUnit = options.xUnit;
+        if (options.yUnit !== undefined) this.yUnit = options.yUnit;
+        this.xScale = options.xScale || "linear";
+        this.yScale = options.yScale || "linear";
+        this.emptyMessage = options.emptyMessage || "Brak danych pomiarowych do wyświetlenia.";
         if (options.resetZoom) this.zoom = null;
+        this.resize();
         this._renderLegend();
         this.render();
     }
@@ -146,13 +173,24 @@ class TDCChart {
         this.render();
     }
 
+    exportPng(filename = "wykres_tdc.png") {
+        this.render();
+        const link = document.createElement("a");
+        link.download = filename;
+        link.href = this.canvas.toDataURL("image/png");
+        link.click();
+    }
+
     _renderLegend() {
         if (!this.legendEl) return;
         this.legendEl.innerHTML = "";
         this.series.forEach((s) => {
             const item = document.createElement("div");
             item.className = "legend-item" + (s.hidden ? " hidden-series" : "");
-            item.innerHTML = `<span class="legend-swatch" style="background:${s.color}"></span><span>${s.name}</span>`;
+            const style = s.dashed
+                ? `border-top:2px dashed ${s.color};height:0;`
+                : `background:${s.color};`;
+            item.innerHTML = `<span class="legend-swatch" style="${style}"></span><span>${s.name}</span>`;
             item.onclick = () => {
                 s.hidden = !s.hidden;
                 item.classList.toggle("hidden-series", s.hidden);
@@ -168,26 +206,39 @@ class TDCChart {
         for (const s of this.series) {
             if (s.hidden) continue;
             for (const pt of s.points) {
-                if (!Number.isFinite(pt.x) || !Number.isFinite(pt.y)) continue;
-                if (pt.x < xMin) xMin = pt.x;
-                if (pt.x > xMax) xMax = pt.x;
-                if (pt.y < yMin) yMin = pt.y;
-                if (pt.y > yMax) yMax = pt.y;
+                const tx = this._tx(pt.x);
+                const ty = this._ty(pt.y);
+                if (!Number.isFinite(tx) || !Number.isFinite(ty)) continue;
+                if (tx < xMin) xMin = tx;
+                if (tx > xMax) xMax = tx;
+                if (ty < yMin) yMin = ty;
+                if (ty > yMax) yMax = ty;
                 count++;
             }
-            if (typeof s.mean === "number" && Number.isFinite(s.mean)) {
-                if (s.mean < yMin) yMin = s.mean;
-                if (s.mean > yMax) yMax = s.mean;
+            if (typeof s.mean === "number") {
+                const tm = this._ty(s.mean);
+                if (Number.isFinite(tm)) {
+                    if (tm < yMin) yMin = tm;
+                    if (tm > yMax) yMax = tm;
+                }
             }
         }
         if (count === 0) return null;
-        if (xMin === xMax) { xMin -= 1; xMax += 1; }
+        if (xMin === xMax) {
+            const pad = this.xScale === "log" ? 0.5 : 1;
+            xMin -= pad;
+            xMax += pad;
+        } else if (this.xScale === "log") {
+            const pad = (xMax - xMin) * 0.05;
+            xMin -= pad;
+            xMax += pad;
+        }
         if (yMin === yMax) {
-            const pad = Math.abs(yMin) * 0.05 || 1;
+            const pad = this.yScale === "log" ? 0.5 : (Math.abs(yMin) * 0.05 || 1);
             yMin -= pad;
             yMax += pad;
         } else {
-            const yPad = (yMax - yMin) * 0.08;
+            const yPad = (yMax - yMin) * 0.1;
             yMin -= yPad;
             yMax += yPad;
         }
@@ -198,12 +249,12 @@ class TDCChart {
         return this.zoom || this._getDataBounds();
     }
 
-    _xToPx(x, b, p) {
-        return p.left + ((x - b.xMin) / (b.xMax - b.xMin)) * p.w;
+    _txToPx(tx, b, p) {
+        return p.left + ((tx - b.xMin) / (b.xMax - b.xMin)) * p.w;
     }
 
-    _yToPx(y, b, p) {
-        return p.top + p.h - ((y - b.yMin) / (b.yMax - b.yMin)) * p.h;
+    _tyToPx(ty, b, p) {
+        return p.top + p.h - ((ty - b.yMin) / (b.yMax - b.yMin)) * p.h;
     }
 
     _applyBoxZoom(p1, p2) {
@@ -229,7 +280,7 @@ class TDCChart {
         const p = this._plotRect();
         if (!b || !this._inPlot(mx, my)) {
             this.hoverPoint = null;
-            this.tooltip.style.display = "none";
+            if (this.tooltip) this.tooltip.style.display = "none";
             this.render();
             return;
         }
@@ -239,8 +290,11 @@ class TDCChart {
         for (const s of this.series) {
             if (s.hidden) continue;
             for (const pt of s.points) {
-                const px = this._xToPx(pt.x, b, p);
-                const py = this._yToPx(pt.y, b, p);
+                const tx = this._tx(pt.x);
+                const ty = this._ty(pt.y);
+                if (!Number.isFinite(tx) || !Number.isFinite(ty)) continue;
+                const px = this._txToPx(tx, b, p);
+                const py = this._tyToPx(ty, b, p);
                 const dist = Math.hypot(px - mx, py - my);
                 if (dist < bestDist) {
                     bestDist = dist;
@@ -250,38 +304,78 @@ class TDCChart {
         }
 
         this.hoverPoint = best;
-        if (best) {
+        if (best && this.tooltip) {
             const meta = best.pt.meta || {};
+            const xDesc = this.xUnit
+                ? `${this._fmtVal(best.pt.x)} ${this.xUnit}`
+                : `#${best.pt.x}`;
             const lines = [
                 `<strong style="color:${best.series.color}">${best.series.name}</strong>`,
-                `Próbka: #${best.pt.x}`,
-                `Wartość: <strong>${this._fmtVal(best.pt.y)} ns</strong>`,
+                `${meta.xTitle || "X"}: <strong>${xDesc}</strong>`,
+                `Wartość: <strong>${this._fmtVal(best.pt.y)} ${this.yUnit}</strong>`,
             ];
-            if (meta.exact) lines.push(`Dokładna: ${meta.exact} ns`);
+            if (meta.exact) lines.push(`Decimal: ${meta.exact} ${this.yUnit}`);
             if (meta.timestamp) lines.push(`Czas: ${new Date(meta.timestamp).toLocaleTimeString()}`);
             this.tooltip.innerHTML = lines.join("<br>");
             this.tooltip.style.display = "block";
 
-            const tipW = this.tooltip.offsetWidth || 180;
-            const tipH = this.tooltip.offsetHeight || 70;
+            const tipW = this.tooltip.offsetWidth || 190;
+            const tipH = this.tooltip.offsetHeight || 72;
             const left = (best.px + 14 + tipW > this.width) ? best.px - tipW - 14 : best.px + 14;
             const top = Math.max(8, Math.min(this.height - tipH - 8, best.py - tipH / 2));
             this.tooltip.style.left = `${left}px`;
             this.tooltip.style.top = `${top}px`;
-        } else {
+        } else if (this.tooltip) {
             this.tooltip.style.display = "none";
         }
         this.render();
     }
 
     _fmtVal(v) {
+        if (!Number.isFinite(v)) return "-";
         const abs = Math.abs(v);
-        if (abs >= 1e7) return v.toExponential(4);
+        if (abs === 0) return "0";
+        if (abs >= 1e6 || abs < 1e-3) return v.toExponential(3);
         if (abs >= 1000) return v.toFixed(2);
-        return v.toFixed(4);
+        if (abs >= 1) return v.toFixed(4);
+        return v.toFixed(5);
+    }
+
+    _buildAxisTicks(minT, maxT, scale, count) {
+        if (scale !== "log") {
+            const ticks = [];
+            for (let i = 0; i <= count; i++) {
+                const v = minT + (i / count) * (maxT - minT);
+                ticks.push({ t: v, label: this._fmtVal(v), major: true });
+            }
+            return ticks;
+        }
+        const minExp = Math.floor(minT);
+        const maxExp = Math.ceil(maxT);
+        const ticks = [];
+        for (let e = minExp; e <= maxExp; e++) {
+            for (const mult of [1, 2, 5]) {
+                const val = mult * Math.pow(10, e);
+                const tv = Math.log10(val);
+                if (tv >= minT - 1e-6 && tv <= maxT + 1e-6) {
+                    const label = mult === 1
+                        ? (e >= -2 && e <= 4 ? String(val) : `1e${e}`)
+                        : (maxExp - minExp <= 3 ? this._fmtVal(val) : "");
+                    ticks.push({ t: tv, label, major: mult === 1 });
+                }
+            }
+        }
+        if (ticks.length < 2) {
+            for (let i = 0; i <= 4; i++) {
+                const tv = minT + (i / 4) * (maxT - minT);
+                ticks.push({ t: tv, label: this._fmtVal(Math.pow(10, tv)), major: true });
+            }
+        }
+        return ticks;
     }
 
     render() {
+        if (!this.width || !this.height) return;
         const ctx = this.ctx;
         ctx.clearRect(0, 0, this.width, this.height);
         ctx.fillStyle = "#090f1d";
@@ -294,51 +388,57 @@ class TDCChart {
             ctx.fillStyle = "#64748b";
             ctx.font = "14px sans-serif";
             ctx.textAlign = "center";
-            ctx.fillText("Brak danych pomiarowych do wyświetlenia.", this.width / 2, this.height / 2);
+            ctx.fillText(this.emptyMessage, this.width / 2, this.height / 2);
             return;
         }
 
-        // Siatka i osie
-        ctx.strokeStyle = "#1e293b";
-        ctx.lineWidth = 1;
-        ctx.fillStyle = "#94a3b8";
+        // Siatka i etykiety osi
         ctx.font = "11px ui-monospace, Consolas, monospace";
 
-        const yTicks = 6;
-        for (let i = 0; i <= yTicks; i++) {
-            const frac = i / yTicks;
-            const yVal = b.yMin + frac * (b.yMax - b.yMin);
-            const py = this._yToPx(yVal, b, p);
+        const yTicks = this._buildAxisTicks(b.yMin, b.yMax, this.yScale, 6);
+        for (const tk of yTicks) {
+            const py = this._tyToPx(tk.t, b, p);
+            ctx.strokeStyle = tk.major ? "#1e293b" : "#141d2e";
+            ctx.lineWidth = 1;
             ctx.beginPath();
             ctx.moveTo(p.left, py);
             ctx.lineTo(p.left + p.w, py);
             ctx.stroke();
 
-            ctx.textAlign = "right";
-            ctx.textBaseline = "middle";
-            ctx.fillText(this._fmtVal(yVal), p.left - 8, py);
+            if (tk.label) {
+                ctx.fillStyle = "#94a3b8";
+                ctx.textAlign = "right";
+                ctx.textBaseline = "middle";
+                ctx.fillText(tk.label, p.left - 8, py);
+            }
         }
 
-        const xTicks = 8;
-        for (let i = 0; i <= xTicks; i++) {
-            const frac = i / xTicks;
-            const xVal = b.xMin + frac * (b.xMax - b.xMin);
-            const px = this._xToPx(xVal, b, p);
+        const xTicks = this._buildAxisTicks(b.xMin, b.xMax, this.xScale, 8);
+        for (const tk of xTicks) {
+            const px = this._txToPx(tk.t, b, p);
+            ctx.strokeStyle = tk.major ? "#1e293b" : "#141d2e";
+            ctx.lineWidth = 1;
             ctx.beginPath();
             ctx.moveTo(px, p.top);
             ctx.lineTo(px, p.top + p.h);
             ctx.stroke();
 
-            ctx.textAlign = "center";
-            ctx.textBaseline = "top";
-            ctx.fillText(String(Math.round(xVal)), px, p.top + p.h + 6);
+            if (tk.label) {
+                ctx.fillStyle = "#94a3b8";
+                ctx.textAlign = "center";
+                ctx.textBaseline = "top";
+                const lbl = (this.xScale === "linear" && !this.xUnit)
+                    ? String(Math.round(tk.t))
+                    : tk.label;
+                ctx.fillText(lbl, px, p.top + p.h + 6);
+            }
         }
 
-        // Etykiety osi
+        // Opisy osi
         ctx.fillStyle = "#cbd5e1";
         ctx.font = "12px sans-serif";
         ctx.textAlign = "center";
-        ctx.fillText(this.xLabel, p.left + p.w / 2, this.height - 16);
+        ctx.fillText(this.xLabel, p.left + p.w / 2, this.height - 15);
 
         ctx.save();
         ctx.translate(16, p.top + p.h / 2);
@@ -346,15 +446,14 @@ class TDCChart {
         ctx.fillText(this.yLabel, 0, 0);
         ctx.restore();
 
-        // Clip do wnętrza wykresu
+        // Obszar danych
         ctx.save();
         ctx.beginPath();
         ctx.rect(p.left, p.top, p.w, p.h);
         ctx.clip();
 
-        // Linia zera jeśli w zakresie
-        if (b.yMin <= 0 && b.yMax >= 0) {
-            const zy = this._yToPx(0, b, p);
+        if (this.yScale === "linear" && b.yMin <= 0 && b.yMax >= 0) {
+            const zy = this._tyToPx(0, b, p);
             ctx.strokeStyle = "#475569";
             ctx.lineWidth = 1.2;
             ctx.beginPath();
@@ -363,43 +462,56 @@ class TDCChart {
             ctx.stroke();
         }
 
-        // Serie danych
         for (const s of this.series) {
             if (s.hidden || s.points.length === 0) continue;
 
-            // Przerywana linia średniej
-            if (typeof s.mean === "number" && Number.isFinite(s.mean)) {
-                const my = this._yToPx(s.mean, b, p);
-                ctx.save();
-                ctx.strokeStyle = s.color;
-                ctx.globalAlpha = 0.65;
-                ctx.setLineDash([6, 4]);
-                ctx.lineWidth = 1.3;
-                ctx.beginPath();
-                ctx.moveTo(p.left, my);
-                ctx.lineTo(p.left + p.w, my);
-                ctx.stroke();
-                ctx.restore();
+            if (typeof s.mean === "number") {
+                const tm = this._ty(s.mean);
+                if (Number.isFinite(tm)) {
+                    const my = this._tyToPx(tm, b, p);
+                    ctx.save();
+                    ctx.strokeStyle = s.color;
+                    ctx.globalAlpha = 0.65;
+                    ctx.setLineDash([6, 4]);
+                    ctx.lineWidth = 1.3;
+                    ctx.beginPath();
+                    ctx.moveTo(p.left, my);
+                    ctx.lineTo(p.left + p.w, my);
+                    ctx.stroke();
+                    ctx.restore();
+                }
             }
 
-            // Linia ciągła
+            ctx.save();
             ctx.strokeStyle = s.color;
-            ctx.lineWidth = 1.7;
+            ctx.lineWidth = s.dashed ? 1.8 : 1.7;
+            if (s.dashed) ctx.setLineDash([7, 4]);
             ctx.beginPath();
-            s.points.forEach((pt, idx) => {
-                const px = this._xToPx(pt.x, b, p);
-                const py = this._yToPx(pt.y, b, p);
-                if (idx === 0) ctx.moveTo(px, py);
-                else ctx.lineTo(px, py);
-            });
+            let started = false;
+            for (const pt of s.points) {
+                const tx = this._tx(pt.x);
+                const ty = this._ty(pt.y);
+                if (!Number.isFinite(tx) || !Number.isFinite(ty)) continue;
+                const px = this._txToPx(tx, b, p);
+                const py = this._tyToPx(ty, b, p);
+                if (!started) {
+                    ctx.moveTo(px, py);
+                    started = true;
+                } else {
+                    ctx.lineTo(px, py);
+                }
+            }
             ctx.stroke();
+            ctx.restore();
 
-            // Punkty gdy mało próbek
-            if (s.points.length <= 120) {
+            if (!s.dashed && s.points.length <= 120) {
                 ctx.fillStyle = s.color;
                 for (const pt of s.points) {
-                    const px = this._xToPx(pt.x, b, p);
-                    const py = this._yToPx(pt.y, b, p);
+                    const tx = this._tx(pt.x);
+                    const ty = this._ty(pt.y);
+                    if (!Number.isFinite(tx) || !Number.isFinite(ty)) continue;
+                    const px = this._txToPx(tx, b, p);
+                    const py = this._tyToPx(ty, b, p);
                     ctx.beginPath();
                     ctx.arc(px, py, 2.8, 0, Math.PI * 2);
                     ctx.fill();
@@ -407,7 +519,6 @@ class TDCChart {
             }
         }
 
-        // Zaznaczenie hover
         if (this.hoverPoint) {
             const { px, py, series } = this.hoverPoint;
             ctx.strokeStyle = "rgba(148, 163, 184, 0.4)";
@@ -429,7 +540,6 @@ class TDCChart {
             ctx.stroke();
         }
 
-        // Prostokąt zoomu
         if (this.dragStart && this.dragCurrent) {
             const x = Math.min(this.dragStart.x, this.dragCurrent.x);
             const y = Math.min(this.dragStart.y, this.dragCurrent.y);
@@ -443,8 +553,6 @@ class TDCChart {
         }
 
         ctx.restore();
-
-        // Ramka obszaru wykresu
         ctx.strokeStyle = "#334155";
         ctx.lineWidth = 1;
         ctx.strokeRect(p.left, p.top, p.w, p.h);

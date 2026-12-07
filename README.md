@@ -77,13 +77,11 @@ python server.py --mock
 ### 2. Sterowanie przez stronę WWW (100% offline)
 Otwórz w przeglądarce: `http://<IP_komputera>:5000` (lub `http://127.0.0.1:5000`) i zaloguj się kontem z `users.py`.
 
-Panel umożliwia:
-- wybór trybu (Serial / Mock), portu COM/ttyUSB, baudrate oraz aktywnych kanałów (domyślnie dostępne 1–6, aktywne `[1, 2]`),
-- ustawianie i odczyt progów (`setThresh` / `getThresh`) oraz zboczy (`edge r/f`) osobno dla każdego kanału,
-- kalibrację (`calib`), zegar referencyjny (`setRefClk int/ext`), tryb `measModeTI`, konfigurację IP (`getIP` / `setIP`), konsolę surowych komend (`help`, `tiRd`, `dataCnt`, itd.),
-- start / stop pomiaru (z blokadą i wyszarzeniem przycisków konfiguracyjnych podczas trwającego pomiaru),
-- interaktywne wykresy offline (pary różnic **A − B** z linią średniej i `Odejmij średnią`, pojedyncze kanały + detrending, zoom prostokątem i kółkiem myszy, dokładny tooltip w nanosekundach `ns`),
-- przegląd historii sesji wszystkich użytkowników i eksport do CSV.
+Panel podzielony jest na 4 przejrzyste zakładki:
+- **Główny** — start/stop bieżącego pomiaru, odczyt na żywo z pełną precyzją `Decimal` oraz wykresy bieżącego zakresu (okno czasowe i limit próbek): **Różnice par (A − B)**, **Kanały / Detrending**, **TIE**, **MTIE (log-log)**, **TDEV (log-log)** z opcjonalnymi maskami ITU-T (**PRC G.811**, **PRTC-A**, **PRTC-B**), eksportem wykresu do **PNG** i tabeli wyników do **CSV**.
+- **Ustawienia** — konfiguracja portu `COM`/USB (`auto`), baudrate, trybu `Serial / Mock`, komendy `dataCnt`, aktywnych kanałów (1–6, domyślnie `[1, 2]`), progów (`setThresh` / `getThresh`), zboczy (`edge r/f`), zegara `int/ext`, kalibracji (`calib`), trybu `measModeTI` i sieci `IP` urządzenia.
+- **Archiwum** — filtrowanie zapisanych sesji (użytkownik, nazwa, status, kanał, daty), podgląd wszystkich wykresów wybranej sesji bezpośrednio na ekranie oraz pobieranie plików **CSV**, oryginalnych **TXT** z folderu użytkownika i wyników TIE/MTIE/TDEV.
+- **Pomoc** — skrócona instrukcja, opis metryk TIE/MTIE/TDEV, przykłady `cli`/`curl` oraz konsola surowych komend TIA-V110 (`help`, `tiRd`, `dataCnt`).
 
 ### 3. Sterowanie z terminala / przez SSH (`cli.py`)
 Tryb interaktywnego menu:

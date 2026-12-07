@@ -13,13 +13,20 @@
             <span>TDC Control — TIA-V110</span>
         </div>
 
+        <nav class="main-nav" aria-label="Nawigacja główna">
+            <button id="nav-main" class="nav-btn active" onclick="switchView('main')">Główny</button>
+            <button id="nav-settings" class="nav-btn" onclick="switchView('settings')">Ustawienia</button>
+            <button id="nav-archive" class="nav-btn" onclick="switchView('archive')">Archiwum</button>
+            <button id="nav-help" class="nav-btn" onclick="switchView('help')">Pomoc</button>
+        </nav>
+
         <div class="status-pills">
             <span class="pill" id="pill-conn">ŁADOWANIE...</span>
             <span class="pill" id="pill-meas">...</span>
         </div>
 
         <div class="user-area">
-            <span>Zalogowany: <strong>{{ user.display_name }}</strong> ({{ user.username }})</span>
+            <span><strong>{{ user.display_name }}</strong> ({{ user.username }})</span>
             <form method="post" action="{{ url_for('auth.logout_web') }}" style="margin:0;">
                 <button type="submit" class="sm">Wyloguj</button>
             </form>
@@ -27,183 +34,446 @@
     </header>
 
     <main class="container">
-        <!-- Baner aktywnego pomiaru (widoczny dla wszystkich, każdy może zatrzymać) -->
+        <!-- Globalny baner aktywnego pomiaru (widoczny w każdej zakładce) -->
         <div class="banner" id="active-banner">
             <span id="banner-text">Trwa pomiar...</span>
-            <button class="danger sm" onclick="stopMeasurement()">Zatrzymaj pomiar</button>
+            <button class="danger sm" onclick="stopMeasurement()">■ Zatrzymaj pomiar</button>
         </div>
 
-        <!-- Podgląd na żywo aktywnych kanałów -->
-        <section class="card">
-            <h2>Bieżące odczyty na żywo (nanosekundy)</h2>
-            <div class="ch-live-grid" id="live-cards"></div>
-        </section>
-
-        <!-- Sterowanie pomiarem i komendami urządzenia -->
-        <div class="grid-2">
+        <!-- ============================================================= -->
+        <!-- ZAKŁADKA 1: EKRAN GŁÓWNY (BIEŻĄCY POMIAR + WYKRESY)            -->
+        <!-- ============================================================= -->
+        <div id="view-main" class="view-section active">
             <section class="card">
-                <h2>Sterowanie Pomiarem</h2>
+                <h2>
+                    <span>Sterowanie Pomiarem (Bieżąca Sesja)</span>
+                    <span id="main-port-badge" style="font-size:0.8rem;color:var(--muted);font-weight:500;"></span>
+                </h2>
                 <div class="row">
                     <label for="meas-name">Nazwa sesji:</label>
-                    <input type="text" id="meas-name" class="lock-on-measure" placeholder="np. test_1pps" style="width:170px;">
+                    <input type="text" id="meas-name" class="lock-on-measure" placeholder="np. pomiar_1pps" style="width:180px;">
                     <label for="meas-limit">Limit próbek (0 = ∞):</label>
                     <input type="number" id="meas-limit" class="lock-on-measure" value="0" min="0" style="width:95px;">
-                </div>
-                <div class="row">
                     <button id="btn-start" class="success" onclick="startMeasurement()">▶ Start pomiaru</button>
                     <button id="btn-stop" class="danger" onclick="stopMeasurement()" disabled>■ Stop pomiaru</button>
-                    <button class="lock-on-measure primary" onclick="configureAll()">Konfiguruj wszystko</button>
-                </div>
-                <div class="row">
-                    <button class="lock-on-measure" onclick="calibrateDevice()">Kalibracja (calib)</button>
-                    <button class="lock-on-measure" onclick="setMeasModeTI()">Tryb TI (measModeTI)</button>
-                    <label for="cfg-refclk">Zegar Ref:</label>
-                    <select id="cfg-refclk" class="lock-on-measure">
-                        <option value="int">Wewnętrzny (int)</option>
-                        <option value="ext">Zewnętrzny (ext)</option>
-                    </select>
-                    <button class="sm lock-on-measure" onclick="setRefClk()">Ustaw zegar</button>
                 </div>
             </section>
 
             <section class="card">
-                <h2>Połączenie Serial / Tryb Pracy</h2>
+                <h2>Bieżące odczyty na żywo (pełna precyzja Decimal [ns])</h2>
+                <div class="ch-live-grid" id="live-cards"></div>
+            </section>
+
+            <section class="card" id="main-charts-card">
+                <h2>
+                    <span>Wykresy Bieżącego Zakresu (Offline, ns)</span>
+                    <span style="font-size:0.78rem;color:var(--muted);font-weight:400;">Przeciągnij = zoom • Kółko = zoom • Podwójne kliknięcie = reset</span>
+                </h2>
+
+                <!-- Tryb wykresu -->
                 <div class="row">
-                    <label for="cfg-mode">Tryb:</label>
-                    <select id="cfg-mode" class="lock-on-measure">
-                        <option value="serial">Sprzęt (Serial)</option>
-                        <option value="mock">Symulator (Mock)</option>
-                    </select>
-                    <label for="cfg-port">Port:</label>
-                    <input type="text" id="cfg-port" class="lock-on-measure" style="width:110px;">
-                    <select id="port-suggestions" class="lock-on-measure" style="max-width:170px;">
-                        <option value="">-- Wykryte porty --</option>
-                    </select>
-                    <button class="sm lock-on-measure" onclick="scanPorts()">Skanuj</button>
+                    <div class="tabs">
+                        <button id="main-tab-diff" class="tab-btn active" onclick="setChartMode('main', 'diff')">Różnice par (A − B)</button>
+                        <button id="main-tab-channel" class="tab-btn" onclick="setChartMode('main', 'channel')">Kanały / Detrending</button>
+                        <button id="main-tab-tie" class="tab-btn" onclick="setChartMode('main', 'tie')">TIE</button>
+                        <button id="main-tab-mtie" class="tab-btn" onclick="setChartMode('main', 'mtie')">MTIE (log-log)</button>
+                        <button id="main-tab-tdev" class="tab-btn" onclick="setChartMode('main', 'tdev')">TDEV (log-log)</button>
+                    </div>
                 </div>
+
+                <!-- Wybór zakresu: domyślnie aktualny pomiar + okno / limit -->
                 <div class="row">
-                    <label for="cfg-baud">Baudrate:</label>
-                    <input type="number" id="cfg-baud" class="lock-on-measure" style="width:100px;">
-                    <label for="cfg-interval">Interwał [s]:</label>
-                    <input type="number" step="0.01" id="cfg-interval" class="lock-on-measure" style="width:80px;">
-                    <button class="primary sm lock-on-measure" onclick="saveDeviceConfig()">Zapisz ustawienia</button>
-                    <button class="sm lock-on-measure" onclick="connectDevice()">Połącz</button>
-                    <button class="sm lock-on-measure" onclick="disconnectDevice()">Rozłącz</button>
+                    <label for="main-window">Zakres czasu:</label>
+                    <select id="main-window" onchange="plotView('main', true)">
+                        <option value="0" selected>Cała bieżąca sesja</option>
+                        <option value="60">Ostatnia 1 min</option>
+                        <option value="300">Ostatnie 5 min</option>
+                        <option value="900">Ostatnie 15 min</option>
+                        <option value="3600">Ostatnia 1 godz.</option>
+                    </select>
+
+                    <label for="main-limit">Próbek:</label>
+                    <select id="main-limit" onchange="plotView('main', true)">
+                        <option value="100">100</option>
+                        <option value="500" selected>500</option>
+                        <option value="2000">2000</option>
+                        <option value="0">Wszystkie</option>
+                    </select>
+
+                    <button class="primary sm" onclick="plotView('main', false)">Rysuj (Plot)</button>
+                    <button id="btn-auto-update" class="sm" onclick="toggleAutoUpdate()">Start Auto-odświeżanie</button>
+                    <button class="sm" onclick="charts.main.resetZoom()">Reset Zoom</button>
+                    <button class="sm" onclick="exportChartPng('main')">Zapisz PNG</button>
+                    <button id="main-btn-csv-stability" class="sm" style="display:none;" onclick="exportStabilityCsv('main')">Eksport CSV (TIE/MTIE/TDEV)</button>
                 </div>
+
+                <!-- Kontrolki dla Różnic A-B -->
+                <div id="main-ctrl-diff" class="row">
+                    <div id="main-pairs-list" class="row" style="margin:0;"></div>
+                    <button class="sm" onclick="addPair('main')">+ Dodaj parę</button>
+                </div>
+
+                <!-- Kontrolki dla Kanały/Detrending -->
+                <div id="main-ctrl-channel" class="row" style="display:none;">
+                    <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;color:var(--text);">
+                        <input type="checkbox" id="main-chk-detrend" onchange="plotView('main', true)">
+                        Usuń trend okresowy (Detrending − n × 1 s)
+                    </label>
+                </div>
+
+                <!-- Kontrolki dla TIE / MTIE / TDEV -->
+                <div id="main-ctrl-stability" class="row" style="display:none;">
+                    <label>Źródło:</label>
+                    <select id="main-stab-source" onchange="onStabilitySourceChange('main')">
+                        <option value="pair" selected>Para kanałów (A − B)</option>
+                        <option value="channel">Pojedynczy kanał</option>
+                    </select>
+                    <label>CH A:</label>
+                    <select id="main-stab-ch1" onchange="plotView('main', true)"></select>
+                    <span id="main-stab-ch2-wrap">
+                        <label>CH B:</label>
+                        <select id="main-stab-ch2" onchange="plotView('main', true)"></select>
+                    </span>
+
+                    <label>Krok τ₀ [s]:</label>
+                    <select id="main-stab-tau0-mode" onchange="onTau0ModeChange('main')">
+                        <option value="auto" selected>Auto</option>
+                        <option value="manual">Ręczny</option>
+                    </select>
+                    <input type="number" step="0.001" min="0.000001" id="main-stab-tau0-val" value="1.0" style="width:85px;display:none;" onchange="plotView('main', true)">
+
+                    <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;color:var(--text);">
+                        <input type="checkbox" id="main-stab-drift" onchange="plotView('main', true)">
+                        Usuń dryft liniowy
+                    </label>
+
+                    <span id="main-stab-grid-wrap">
+                        <label>Siatka τ:</label>
+                        <select id="main-stab-grid" onchange="plotView('main', true)">
+                            <option value="log" selected>Logarytmiczna</option>
+                            <option value="octave">Oktawy (2ⁿ)</option>
+                            <option value="decade">Dekady (1-2-5)</option>
+                        </select>
+                        <label>Maska ITU-T:</label>
+                        <select id="main-stab-mask" onchange="plotView('main', true)">
+                            <option value="none" selected>Brak</option>
+                            <option value="prc">PRC (G.811)</option>
+                            <option value="prtc_a">PRTC-A (G.8272)</option>
+                            <option value="prtc_b">PRTC-B (G.8272)</option>
+                        </select>
+                    </span>
+                </div>
+
+                <div class="stats-bar" id="main-stats-bar"></div>
+                <div class="chart-wrapper">
+                    <canvas id="main-chart"></canvas>
+                    <div class="chart-tooltip" id="main-tooltip"></div>
+                </div>
+                <div class="chart-legend" id="main-legend"></div>
             </section>
         </div>
 
-        <!-- Kanały wejściowe 1-6 (progi, zbocza, włączanie/wyłączanie) -->
-        <section class="card">
-            <h2>
-                <span>Kanały Wejściowe (1–6): Aktywność, Progi i Zbocza</span>
-                <span style="display:flex;gap:8px;">
-                    <button class="sm lock-on-measure" onclick="refreshThresholds()">Odczytaj progi (getThresh)</button>
-                    <button class="sm primary lock-on-measure" onclick="saveDeviceConfig()">Zapisz aktywne kanały</button>
-                </span>
-            </h2>
-            <div class="channels-grid" id="channels-grid"></div>
-        </section>
+        <!-- ============================================================= -->
+        <!-- ZAKŁADKA 2: USTAWIENIA (PORT COM, KANAŁY, KALIBRACJA, IP)      -->
+        <!-- ============================================================= -->
+        <div id="view-settings" class="view-section">
+            <div class="grid-2">
+                <section class="card">
+                    <h2>Ustawienia Portu COM / Serial i Trybu Pracy</h2>
+                    <div class="row">
+                        <label for="cfg-mode">Tryb:</label>
+                        <select id="cfg-mode" class="lock-on-measure">
+                            <option value="serial">Sprzęt (Serial / USB)</option>
+                            <option value="mock">Symulator (Mock)</option>
+                        </select>
+                        <label for="cfg-port">Port:</label>
+                        <input type="text" id="cfg-port" class="lock-on-measure" placeholder="COM14 / /dev/ttyUSB0 / auto" style="width:140px;">
+                        <select id="port-suggestions" class="lock-on-measure" style="max-width:190px;">
+                            <option value="">-- Wykryte porty --</option>
+                        </select>
+                        <button class="sm lock-on-measure" onclick="scanPorts()">Skanuj porty</button>
+                    </div>
+                    <div class="row">
+                        <label for="cfg-baud">Baudrate:</label>
+                        <input type="number" id="cfg-baud" class="lock-on-measure" style="width:105px;">
+                        <label for="cfg-interval">Interwał [s]:</label>
+                        <input type="number" step="0.01" id="cfg-interval" class="lock-on-measure" style="width:80px;">
+                        <label for="cfg-datacnt">Komenda bufora:</label>
+                        <input type="text" id="cfg-datacnt" class="lock-on-measure" value="dataCnt" style="width:95px;" title="dataCnt lub DataCnt">
+                    </div>
+                    <div class="row">
+                        <button class="primary lock-on-measure" onclick="saveDeviceConfig()">Zapisz ustawienia COM i kanałów</button>
+                        <button class="lock-on-measure" onclick="connectDevice()">Połącz</button>
+                        <button class="lock-on-measure" onclick="disconnectDevice()">Rozłącz</button>
+                    </div>
+                </section>
 
-        <!-- Interaktywne wykresy offline -->
-        <section class="card" id="charts-card">
-            <h2>
-                <span>Interaktywne Wykresy (Offline, ns)</span>
-                <span style="font-size:0.78rem;color:var(--muted);font-weight:400;">Przeciągnij myszą aby przybliżyć • Kółko = zoom • Podwójne kliknięcie = reset</span>
-            </h2>
+                <section class="card">
+                    <h2>Konfiguracja Sprzętowa TIA-V110</h2>
+                    <div class="row">
+                        <button class="primary lock-on-measure" onclick="configureAll()">Konfiguruj wszystko</button>
+                        <button class="lock-on-measure" onclick="calibrateDevice()">Kalibracja (calib)</button>
+                        <button class="lock-on-measure" onclick="setMeasModeTI()">Tryb TI (measModeTI)</button>
+                    </div>
+                    <div class="row">
+                        <label for="cfg-refclk">Zegar referencyjny (setRefClk):</label>
+                        <select id="cfg-refclk" class="lock-on-measure">
+                            <option value="int">Wewnętrzny (int)</option>
+                            <option value="ext">Zewnętrzny (ext)</option>
+                        </select>
+                        <button class="sm lock-on-measure" onclick="setRefClk()">Ustaw zegar</button>
+                    </div>
+                    <h3 style="margin-top:12px;">Sieć IP Urządzenia (getIP / setIP)</h3>
+                    <div class="row">
+                        <button class="sm lock-on-measure" onclick="fetchIp()">Pobierz IP (getIP)</button>
+                        <select id="ip-mode" class="lock-on-measure" onchange="toggleIpFields()">
+                            <option value="DHCP">DHCP</option>
+                            <option value="Static">Static</option>
+                        </select>
+                        <button class="sm lock-on-measure" onclick="setIpConfig()">Ustaw IP</button>
+                    </div>
+                    <div id="ip-static-fields" class="row" style="display:none;">
+                        <input type="text" id="ip-addr" class="lock-on-measure" placeholder="IP" style="width:115px;">
+                        <input type="text" id="ip-mask" class="lock-on-measure" placeholder="Maska" style="width:115px;">
+                        <input type="text" id="ip-gw" class="lock-on-measure" placeholder="Brama" style="width:115px;">
+                        <input type="text" id="ip-dns" class="lock-on-measure" placeholder="DNS" style="width:115px;">
+                    </div>
+                    <div id="ip-output" style="font-size:0.82rem;color:var(--muted);margin-top:4px;"></div>
+                </section>
+            </div>
 
-            <div class="row">
-                <div class="tabs" style="margin:0;">
-                    <button id="tab-diff" class="tab-btn active" onclick="switchChartTab('diff')">Pary różnic (A − B)</button>
-                    <button id="tab-channel" class="tab-btn" onclick="switchChartTab('channel')">Pojedyncze kanały / Detrending</button>
+            <section class="card">
+                <h2>
+                    <span>Kanały Wejściowe (1–6): Aktywność, Progi [V] i Zbocza</span>
+                    <span style="display:flex;gap:8px;">
+                        <button class="sm lock-on-measure" onclick="refreshThresholds()">Odczytaj progi (getThresh)</button>
+                        <button class="sm primary lock-on-measure" onclick="saveDeviceConfig()">Zapisz aktywne kanały</button>
+                    </span>
+                </h2>
+                <div class="channels-grid" id="channels-grid"></div>
+            </section>
+        </div>
+
+        <!-- ============================================================= -->
+        <!-- ZAKŁADKA 3: ARCHIWUM (FILTRY + PODGLĄD NA EKRANIE + POBIERANIE)-->
+        <!-- ============================================================= -->
+        <div id="view-archive" class="view-section">
+            <section class="card">
+                <h2>
+                    <span>Archiwum Pomiarów — Filtrowanie i Przeglądanie</span>
+                    <span id="archive-count-badge" style="font-size:0.82rem;color:var(--muted);font-weight:500;"></span>
+                </h2>
+
+                <div class="row">
+                    <label for="flt-user">Użytkownik:</label>
+                    <select id="flt-user">
+                        <option value="">Wszyscy</option>
+                    </select>
+
+                    <label for="flt-search">Szukaj:</label>
+                    <input type="text" id="flt-search" placeholder="nazwa sesji..." style="width:160px;">
+
+                    <label for="flt-status">Status:</label>
+                    <select id="flt-status">
+                        <option value="">Wszystkie</option>
+                        <option value="running">running</option>
+                        <option value="completed">completed</option>
+                        <option value="stopped">stopped</option>
+                        <option value="error">error</option>
+                    </select>
+
+                    <label for="flt-channel">Kanał:</label>
+                    <select id="flt-channel">
+                        <option value="">Dowolny</option>
+                        <option value="1">CH1</option>
+                        <option value="2">CH2</option>
+                        <option value="3">CH3</option>
+                        <option value="4">CH4</option>
+                        <option value="5">CH5</option>
+                        <option value="6">CH6</option>
+                    </select>
+
+                    <label for="flt-from">Od:</label>
+                    <input type="date" id="flt-from">
+
+                    <label for="flt-to">Do:</label>
+                    <input type="date" id="flt-to">
+
+                    <button class="primary sm" onclick="loadArchiveSessions()">Filtruj</button>
+                    <button class="sm" onclick="clearArchiveFilters()">Wyczyść</button>
                 </div>
 
-                <label for="chart-session">Sesja:</label>
-                <select id="chart-session" onchange="plotChart(true)" style="max-width:300px;"></select>
-
-                <label for="chart-limit">Próbek:</label>
-                <select id="chart-limit" onchange="plotChart(true)">
-                    <option value="100">100</option>
-                    <option value="500" selected>500</option>
-                    <option value="2000">2000</option>
-                    <option value="0">Wszystkie</option>
-                </select>
-
-                <button class="primary sm" onclick="plotChart(false)">Rysuj (Plot)</button>
-                <button id="btn-auto-update" class="sm" onclick="toggleAutoUpdate()">Start Auto-odświeżanie</button>
-                <button class="sm" onclick="state.chart.resetZoom()">Reset Zoom</button>
-            </div>
-
-            <div id="diff-controls" class="row">
-                <div id="pairs-list" class="row" style="margin:0;"></div>
-                <button class="sm" onclick="addPair()">+ Dodaj parę</button>
-            </div>
-
-            <div id="channel-controls" class="row" style="display:none;">
-                <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;color:var(--text);">
-                    <input type="checkbox" id="chk-detrend" onchange="plotChart(true)">
-                    Usuń trend okresowy (Detrending − n × 1 s)
-                </label>
-            </div>
-
-            <div class="stats-bar" id="stats-bar"></div>
-
-            <div class="chart-wrapper">
-                <canvas id="tdc-chart"></canvas>
-                <div class="chart-tooltip" id="chart-tooltip"></div>
-            </div>
-            <div class="chart-legend" id="chart-legend"></div>
-        </section>
-
-        <!-- Sieć IP urządzenia + konsola komend -->
-        <section class="card">
-            <h2>Komendy Zaawansowane TIA-V110 (IP / Konsola)</h2>
-            <div class="row">
-                <button class="sm lock-on-measure" onclick="fetchIp()">Pobierz IP (getIP)</button>
-                <select id="ip-mode" class="lock-on-measure" onchange="toggleIpFields()">
-                    <option value="DHCP">DHCP</option>
-                    <option value="Static">Static</option>
-                </select>
-                <div id="ip-static-fields" class="row" style="display:none;margin:0;">
-                    <input type="text" id="ip-addr" class="lock-on-measure" placeholder="IP" style="width:115px;">
-                    <input type="text" id="ip-mask" class="lock-on-measure" placeholder="Maska" style="width:115px;">
-                    <input type="text" id="ip-gw" class="lock-on-measure" placeholder="Brama" style="width:115px;">
-                    <input type="text" id="ip-dns" class="lock-on-measure" placeholder="DNS" style="width:115px;">
+                <div class="table-wrap">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>ID</th>
+                                <th>Nazwa</th>
+                                <th>Użytkownik (folder)</th>
+                                <th>Kanały</th>
+                                <th>Próbki</th>
+                                <th>Status</th>
+                                <th>Start</th>
+                                <th>Akcje</th>
+                            </tr>
+                        </thead>
+                        <tbody id="archive-tbody"></tbody>
+                    </table>
                 </div>
-                <button class="sm lock-on-measure" onclick="setIpConfig()">Ustaw IP</button>
-                <button class="sm lock-on-measure" onclick="showDeviceHelp()">Pomoc (help)</button>
-            </div>
-            <div class="row">
-                <input type="text" id="raw-cmd" class="lock-on-measure" placeholder="Surowa komenda TIA-V110 (np. getRefClk, tiRd, dataCnt)" style="flex:1;min-width:240px;">
-                <button class="sm lock-on-measure" onclick="sendRawCommand()">Wyślij komendę</button>
-            </div>
-            <pre class="console-out" id="console-out">Gotowy na komendy diagnostyczne...</pre>
-        </section>
+            </section>
 
-        <!-- Historia wszystkich sesji pomiarowych -->
-        <section class="card">
-            <h2>
-                <span>Historia Sesji Pomiarowych (Wszyscy Użytkownicy)</span>
-                <button class="sm" onclick="refreshSessions()">Odśwież listę</button>
-            </h2>
-            <div class="table-wrap">
-                <table>
-                    <thead>
-                        <tr>
-                            <th>ID</th>
-                            <th>Nazwa</th>
-                            <th>Użytkownik (folder)</th>
-                            <th>Kanały</th>
-                            <th>Próbki</th>
-                            <th>Status</th>
-                            <th>Start</th>
-                            <th>Akcje</th>
-                        </tr>
-                    </thead>
-                    <tbody id="sessions-tbody"></tbody>
-                </table>
+            <!-- Panel podglądu wybranej sesji bezpośrednio w Archiwum -->
+            <section class="card" id="archive-detail-card" style="display:none;">
+                <h2>
+                    <span id="archive-detail-title">Podgląd sesji</span>
+                    <span id="archive-downloads" style="display:flex;flex-wrap:wrap;gap:6px;"></span>
+                </h2>
+
+                <div class="stats-bar" id="archive-meta-bar"></div>
+                <div id="archive-txt-files" class="files-list"></div>
+
+                <div class="row" style="margin-top:12px;">
+                    <div class="tabs">
+                        <button id="archive-tab-diff" class="tab-btn active" onclick="setChartMode('archive', 'diff')">Różnice par (A − B)</button>
+                        <button id="archive-tab-channel" class="tab-btn" onclick="setChartMode('archive', 'channel')">Kanały / Detrending</button>
+                        <button id="archive-tab-tie" class="tab-btn" onclick="setChartMode('archive', 'tie')">TIE</button>
+                        <button id="archive-tab-mtie" class="tab-btn" onclick="setChartMode('archive', 'mtie')">MTIE (log-log)</button>
+                        <button id="archive-tab-tdev" class="tab-btn" onclick="setChartMode('archive', 'tdev')">TDEV (log-log)</button>
+                    </div>
+                </div>
+
+                <div class="row">
+                    <label for="archive-limit">Próbek:</label>
+                    <select id="archive-limit" onchange="plotView('archive', true)">
+                        <option value="200">200</option>
+                        <option value="1000" selected>1000</option>
+                        <option value="5000">5000</option>
+                        <option value="0">Wszystkie</option>
+                    </select>
+                    <button class="primary sm" onclick="plotView('archive', false)">Przelicz / Rysuj</button>
+                    <button class="sm" onclick="charts.archive.resetZoom()">Reset Zoom</button>
+                    <button class="sm" onclick="exportChartPng('archive')">Zapisz PNG</button>
+                    <button id="archive-btn-csv-stability" class="sm" style="display:none;" onclick="exportStabilityCsv('archive')">Eksport CSV (TIE/MTIE/TDEV)</button>
+                </div>
+
+                <div id="archive-ctrl-diff" class="row">
+                    <div id="archive-pairs-list" class="row" style="margin:0;"></div>
+                    <button class="sm" onclick="addPair('archive')">+ Dodaj parę</button>
+                </div>
+
+                <div id="archive-ctrl-channel" class="row" style="display:none;">
+                    <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;color:var(--text);">
+                        <input type="checkbox" id="archive-chk-detrend" onchange="plotView('archive', true)">
+                        Usuń trend okresowy (Detrending − n × 1 s)
+                    </label>
+                </div>
+
+                <div id="archive-ctrl-stability" class="row" style="display:none;">
+                    <label>Źródło:</label>
+                    <select id="archive-stab-source" onchange="onStabilitySourceChange('archive')">
+                        <option value="pair" selected>Para kanałów (A − B)</option>
+                        <option value="channel">Pojedynczy kanał</option>
+                    </select>
+                    <label>CH A:</label>
+                    <select id="archive-stab-ch1" onchange="plotView('archive', true)"></select>
+                    <span id="archive-stab-ch2-wrap">
+                        <label>CH B:</label>
+                        <select id="archive-stab-ch2" onchange="plotView('archive', true)"></select>
+                    </span>
+
+                    <label>Krok τ₀ [s]:</label>
+                    <select id="archive-stab-tau0-mode" onchange="onTau0ModeChange('archive')">
+                        <option value="auto" selected>Auto</option>
+                        <option value="manual">Ręczny</option>
+                    </select>
+                    <input type="number" step="0.001" min="0.000001" id="archive-stab-tau0-val" value="1.0" style="width:85px;display:none;" onchange="plotView('archive', true)">
+
+                    <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;color:var(--text);">
+                        <input type="checkbox" id="archive-stab-drift" onchange="plotView('archive', true)">
+                        Usuń dryft liniowy
+                    </label>
+
+                    <span id="archive-stab-grid-wrap">
+                        <label>Siatka τ:</label>
+                        <select id="archive-stab-grid" onchange="plotView('archive', true)">
+                            <option value="log" selected>Logarytmiczna</option>
+                            <option value="octave">Oktawy (2ⁿ)</option>
+                            <option value="decade">Dekady (1-2-5)</option>
+                        </select>
+                        <label>Maska ITU-T:</label>
+                        <select id="archive-stab-mask" onchange="plotView('archive', true)">
+                            <option value="none" selected>Brak</option>
+                            <option value="prc">PRC (G.811)</option>
+                            <option value="prtc_a">PRTC-A (G.8272)</option>
+                            <option value="prtc_b">PRTC-B (G.8272)</option>
+                        </select>
+                    </span>
+                </div>
+
+                <div class="stats-bar" id="archive-stats-bar"></div>
+                <div class="chart-wrapper">
+                    <canvas id="archive-chart"></canvas>
+                    <div class="chart-tooltip" id="archive-tooltip"></div>
+                </div>
+                <div class="chart-legend" id="archive-legend"></div>
+            </section>
+        </div>
+
+        <!-- ============================================================= -->
+        <!-- ZAKŁADKA 4: POMOC + KONSOLA DIAGNOSTYCZNA TIA-V110             -->
+        <!-- ============================================================= -->
+        <div id="view-help" class="view-section">
+            <div class="grid-2">
+                <section class="card">
+                    <h2>Instrukcja Obsługi Panelu</h2>
+                    <ul class="help-list">
+                        <li><strong>Główny:</strong> szybki start/stop pomiaru, odczyt na żywo z pełną precyzją <code>Decimal</code> oraz wykresy bieżącego pomiaru (z wyborem okna czasowego i liczby próbek).</li>
+                        <li><strong>Ustawienia:</strong> konfiguracja portu szeregowego <code>COM</code> / <code>/dev/ttyUSB*</code> (lub <code>auto</code>), tryb <code>Serial / Mock</code>, aktywne kanały (1–6), progi [V], zbocza, zegar referencyjny <code>int/ext</code>, kalibracja i adres IP urządzenia.</li>
+                        <li><strong>Archiwum:</strong> filtrowanie wszystkich zapisanych sesji (użytkownik, nazwa, status, kanał, daty), podgląd wykresów na ekranie oraz pobieranie plików CSV, TXT i wykresów PNG.</li>
+                        <li><strong>Blokada bezpieczeństwa:</strong> podczas trwającego pomiaru wszystkie opcje konfiguracji są wyszarzone. Każdy zalogowany użytkownik widzi, kto uruchomił pomiar, i może go zatrzymać.</li>
+                    </ul>
+
+                    <h3>Metryki Metrologiczne (ITU-T G.810 / G.8272)</h3>
+                    <ul class="help-list">
+                        <li><strong>TIE (Time Interval Error) [ns]:</strong> zmiana błędu fazowego w czasie <code>TIE(t) = x(t) − x(t₀)</code>. Opcja <em>Usuń dryft liniowy</em> usuwa stałe przesunięcie częstotliwości.</li>
+                        <li><strong>MTIE(τ) [ns]:</strong> maksymalna rozpiętość błędu czasu (<code>max − min</code>) w przesuwnym oknie o szerokości <code>τ</code> (skala log-log).</li>
+                        <li><strong>TDEV(τ) [ns]:</strong> odchylenie czasu (estymator <em>overlapping</em> liczony w 35-cyfrowym <code>Decimal</code>) oceniające stabilność fazową i charakter szumu zegara.</li>
+                        <li><strong>Maski ITU-T:</strong> opcjonalne krzywe odniesienia dla <strong>PRC (G.811)</strong>, <strong>PRTC-A</strong> i <strong>PRTC-B (G.8272)</strong>.</li>
+                    </ul>
+                </section>
+
+                <section class="card">
+                    <h2>Sterowanie z Terminala (SSH) i Zewnętrznego API</h2>
+                    <p style="font-size:0.85rem;color:var(--muted);margin-top:0;">Skrypty startowe działają bez ręcznego <code>activate</code>:</p>
+                    <pre class="code-block"># Linux / SSH:
+./start.sh                 # uruchom serwer (Serial)
+./start.sh --mock          # uruchom symulator bez sprzętu
+./cli.sh                   # interaktywne menu CLI
+./cli.sh -u operator1 -p tdc-password-1 status
+./cli.sh -u operator1 -p tdc-password-1 start --limit 100 --watch
+
+# Windows:
+start.bat  /  start.bat --mock  /  cli.bat
+
+# Zewnętrzne API (HTTP Basic lub Bearer token):
+curl -u operator1:tdc-password-1 http://127.0.0.1:5000/api/status
+curl -u operator1:tdc-password-1 "http://127.0.0.1:5000/api/data/stability?mode=pair&amp;input1=1&amp;input2=2&amp;mask=prtc_a"</pre>
+
+                    <h3>Konsola Diagnostyczna TIA-V110</h3>
+                    <div class="row">
+                        <button class="sm lock-on-measure" onclick="showDeviceHelp()">Pomoc z urządzenia (help)</button>
+                        <button class="sm lock-on-measure" onclick="quickRaw('dataCnt')">Bufor (dataCnt)</button>
+                        <button class="sm lock-on-measure" onclick="quickRaw('getRefClk')">Zegar (getRefClk)</button>
+                        <button class="sm lock-on-measure" onclick="quickRaw('tiRd')">Odczyt TI (tiRd)</button>
+                    </div>
+                    <div class="row">
+                        <input type="text" id="raw-cmd" class="lock-on-measure" placeholder="Wpisz surową komendę TIA-V110..." style="flex:1;min-width:200px;">
+                        <button class="sm primary lock-on-measure" onclick="sendRawCommand()">Wyślij</button>
+                    </div>
+                    <pre class="console-out" id="console-out">Gotowy na komendy diagnostyczne TIA-V110...</pre>
+                </section>
             </div>
-        </section>
+        </div>
     </main>
 
     <div class="toast" id="toast"></div>

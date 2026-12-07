@@ -290,23 +290,95 @@ class MeasurementStorage:
         finally:
             conn.close()
 
-    def list_sessions(self, username: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
-        """Zwraca listę wszystkich sesji (najnowsze najpierw), opcjonalnie filtrowaną po użytkowniku."""
+    def list_sessions(
+        self,
+        username: Optional[str] = None,
+        search: Optional[str] = None,
+        status: Optional[str] = None,
+        channel: Optional[int] = None,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        """Zwraca listę sesji (najnowsze najpierw) z obsługą filtrów Archiwum."""
         conn = self._connect()
         try:
+            where_clauses: List[str] = []
+            params: List[Any] = []
+
             if username:
-                rows = conn.execute(
-                    "SELECT * FROM sessions WHERE username = ? ORDER BY id DESC LIMIT ?",
-                    (username, limit),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM sessions ORDER BY id DESC LIMIT ?",
-                    (limit,),
-                ).fetchall()
-            return [self._row_to_session(r) for r in rows]
+                where_clauses.append("username = ?")
+                params.append(username)
+            if search:
+                where_clauses.append("(name LIKE ? OR username LIKE ? OR folder LIKE ?)")
+                like_val = f"%{search.strip()}%"
+                params.extend([like_val, like_val, like_val])
+            if status:
+                where_clauses.append("status = ?")
+                params.append(status)
+            if date_from:
+                where_clauses.append("started_at >= ?")
+                params.append(date_from if "T" in date_from else f"{date_from}T00:00:00Z")
+            if date_to:
+                where_clauses.append("started_at <= ?")
+                params.append(date_to if "T" in date_to else f"{date_to}T23:59:59.999Z")
+
+            where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
+            # Jeśli filtrujemy po kanale (pole JSON), pobierz szerszy zakres i przefiltruj dokładnie w Pythonie
+            sql_limit = max(limit * 5, 500) if channel is not None else limit
+            params.append(sql_limit)
+
+            rows = conn.execute(
+                f"SELECT * FROM sessions {where_sql} ORDER BY id DESC LIMIT ?",
+                params,
+            ).fetchall()
+            sessions = [self._row_to_session(r) for r in rows]
+
+            if channel is not None:
+                ch_int = int(channel)
+                sessions = [s for s in sessions if ch_int in s["active_channels"]]
+
+            return sessions[:limit]
         finally:
             conn.close()
+
+    def list_session_txt_files(self, session_id: int) -> List[Dict[str, Any]]:
+        """Zwraca listę oryginalnych plików TXT zapisanych dla sesji w folderze użytkownika."""
+        info = self.get_session(session_id)
+        if not info:
+            return []
+        user_dir = os.path.join(self.output_dir, info["folder"])
+        if not os.path.isdir(user_dir):
+            return []
+
+        prefix = f"sesja_{session_id}_"
+        files: List[Dict[str, Any]] = []
+        for fname in sorted(os.listdir(user_dir)):
+            if fname.startswith(prefix) and fname.endswith(".txt"):
+                fpath = os.path.join(user_dir, fname)
+                if os.path.isfile(fpath):
+                    files.append(
+                        {
+                            "filename": fname,
+                            "size_bytes": os.path.getsize(fpath),
+                        }
+                    )
+        return files
+
+    def get_session_txt_file_path(self, session_id: int, filename: str) -> Optional[str]:
+        """Bezpiecznie rozwiązuje ścieżkę do pliku TXT danej sesji (ochrona przed path-traversal)."""
+        if not filename or os.path.basename(filename) != filename:
+            return None
+        if not (filename.startswith(f"sesja_{session_id}_") and filename.endswith(".txt")):
+            return None
+        info = self.get_session(session_id)
+        if not info:
+            return None
+        user_dir = os.path.abspath(os.path.join(self.output_dir, info["folder"]))
+        candidate = os.path.abspath(os.path.join(user_dir, filename))
+        if not candidate.startswith(user_dir + os.sep):
+            return None
+        return candidate if os.path.isfile(candidate) else None
 
     def get_latest_session_id(self) -> Optional[int]:
         conn = self._connect()
