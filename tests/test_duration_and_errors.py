@@ -208,3 +208,35 @@ def test_storage_auto_migrates_legacy_sessions_table(tmp_path):
         assert len(updated["error_log"]) == 1
     finally:
         storage.close_all()
+
+
+def test_controller_recovers_orphaned_running_sessions_on_startup(tmp_path):
+    """Osierocone sesje 'running' pozostałe po awarii/restarcie muszą przejść w 'error' przy starcie serwera."""
+    storage = MeasurementStorage(output_dir=str(tmp_path / "wyniki"), save_txt_files=False)
+    orphan = storage.create_session("operator1", "operator1", [1, 2], name="przerwana_pradem")
+    finished = storage.create_session("operator2", "operator2", [1, 2], name="zakonczona_ok")
+    storage.finish_session(finished["id"], status="completed")
+
+    cfg_mgr = ConfigManager(
+        path=str(tmp_path / "config.json"),
+        initial_data={
+            "device": {"mode": "mock"},
+            "storage": {"output_dir": str(tmp_path / "wyniki")},
+        },
+    )
+    mock_dev = MockTDCDevice(active_channels=[1, 2])
+    ctrl = TDCController(cfg_mgr, storage, device=mock_dev, auto_connect=False)
+    try:
+        s_orphan = storage.get_session(orphan["id"])
+        s_ok = storage.get_session(finished["id"])
+
+        assert s_orphan["status"] == "error"
+        assert s_orphan["stopped_at"] is not None
+        assert "restart" in (s_orphan["error_message"] or "").lower()
+        assert any(e["level"] == "ERROR" for e in s_orphan["error_log"])
+
+        # Zakończona sesja nie została ruszona
+        assert s_ok["status"] == "completed"
+        assert s_ok["error_message"] is None
+    finally:
+        ctrl.shutdown()

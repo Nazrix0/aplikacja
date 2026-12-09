@@ -158,6 +158,26 @@ def test_stability_bundle_handles_dropped_pulse_without_1s_spike():
     assert max(p["value_ns"] for p in bundle["tdev"]) < 1.0
 
 
+def test_large_dataset_mtie_and_tdev_numpy_fast_and_accurate():
+    """Sprawdza szybką ścieżkę NumPy (>500 próbek): 10 000 próbek musi liczyć się poniżej 2 s i dokładnie."""
+    n = 10_000
+    # Czysty dryft 0.01 ns/s + mała oscylacja ±0.5 ns
+    phase = [Decimal("1000000") + Decimal("0.01") * Decimal(i) + (Decimal("0.5") if i % 2 == 0 else Decimal("-0.5")) for i in range(n)]
+
+    t0 = time.monotonic()
+    mtie = compute_mtie(phase, tau0_s=1.0, grid="log")
+    tdev = compute_tdev(phase, tau0_s=1.0, grid="log")
+    elapsed = time.monotonic() - t0
+
+    assert elapsed < 2.0, f"Obliczenia dla 10 000 próbek trwały zbyt długo: {elapsed:.2f}s"
+    assert len(mtie) > 20
+    assert len(tdev) > 15
+    # Całkowita rozpiętość dla n=9999 to ~0.01*9999 + 1.0 = ~100.99 ns
+    assert abs(mtie[-1]["value_ns"] - 100.99) < 0.05
+    # TDEV dla małej oscylacji ±0.5 ns musi być rzędu ~0.5 ns (i spadać z tau)
+    assert tdev[0]["value_ns"] > tdev[-1]["value_ns"]
+
+
 def _basic_header(user: str, password: str) -> dict:
     raw = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
     return {"Authorization": f"Basic {raw}"}

@@ -360,6 +360,48 @@ class MeasurementStorage:
             "error_count": len(error_log),
         }
 
+    def recover_orphaned_sessions(
+        self,
+        reason: str = "Przerwano przez restart serwera lub utratę zasilania.",
+    ) -> int:
+        """
+        Oznacza wszystkie niedomknięte sesje ze statusem 'running' (pozostałe po awarii
+        lub restarcie serwera) jako 'error', z czytelnym wpisem w error_log.
+        """
+        stopped_at = utc_now_iso()
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT id, error_log FROM sessions WHERE status = 'running'"
+                ).fetchall()
+                if not rows:
+                    return 0
+                with conn:
+                    for row in rows:
+                        try:
+                            log_list = json.loads(row["error_log"] or "[]")
+                        except Exception:
+                            log_list = []
+                        log_list.append(
+                            {
+                                "timestamp": stopped_at,
+                                "level": "ERROR",
+                                "message": reason,
+                            }
+                        )
+                        conn.execute(
+                            """
+                            UPDATE sessions
+                            SET status = 'error', stopped_at = ?, error_message = ?, error_log = ?
+                            WHERE id = ?
+                            """,
+                            (stopped_at, reason, json.dumps(log_list[-200:], ensure_ascii=False), row["id"]),
+                        )
+                return len(rows)
+            finally:
+                conn.close()
+
     def get_session(self, session_id: int) -> Optional[Dict[str, Any]]:
         conn = self._connect()
         try:

@@ -98,6 +98,33 @@ function formatDecimalString(decStr, decimals = 6) {
     return trimmed === "-0" || trimmed === "" ? "0" : trimmed;
 }
 
+/** Dodaje spacje co 3 cyfry w części całkowitej (np. 12000000012.45 -> '12 000 000 012.45'). */
+function groupThousands(numStr) {
+    const [intPart, fracPart] = String(numStr).split(".");
+    const grouped = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, " ");
+    return fracPart !== undefined ? `${grouped}.${fracPart}` : grouped;
+}
+
+/**
+ * Formatuje wartość w nanosekundach na czytelną dla człowieka jednostkę (ps / ns / µs / ms / s),
+ * zachowując dokładny zapis w ns do wyświetlenia jako podpis.
+ */
+function formatReadableNs(decStr) {
+    if (decStr === null || decStr === undefined || decStr === "") {
+        return { human: "Brak danych", exactNs: "" };
+    }
+    const num = Number(decStr);
+    const exactNs = `${groupThousands(formatDecimalString(decStr, 4))} ns`;
+    if (!Number.isFinite(num)) return { human: exactNs, exactNs };
+    const abs = Math.abs(num);
+    if (abs === 0) return { human: "0 ns", exactNs: "0 ns" };
+    if (abs < 1) return { human: `${(num * 1000).toFixed(2)} ps`, exactNs };
+    if (abs < 1e3) return { human: `${num.toFixed(3)} ns`, exactNs };
+    if (abs < 1e6) return { human: `${(num / 1e3).toFixed(3)} µs`, exactNs };
+    if (abs < 1e9) return { human: `${(num / 1e6).toFixed(3)} ms`, exactNs };
+    return { human: `${groupThousands((num / 1e9).toFixed(3))} s`, exactNs };
+}
+
 async function apiFetch(url, options = {}) {
     const opts = {
         headers: { "Content-Type": "application/json", ...(options.headers || {}) },
@@ -311,14 +338,16 @@ function renderLiveCards(st) {
         const last = st.last_values[String(ch)];
         const card = document.createElement("div");
         card.className = "live-card";
-        // Bezpośrednie formatowanie stringa Decimal (bez utraty precyzji JS float!)
-        const valText = last ? `${formatDecimalString(last.parsed_value, 6)} ns` : "Brak danych";
+        const fmt = last ? formatReadableNs(last.parsed_value) : null;
+        const valText = fmt ? fmt.human : "Brak danych";
+        const exactText = last ? `${groupThousands(formatDecimalString(last.parsed_value, 6))} ns` : "";
         const metaText = last
-            ? `Event #${last.event_cnt} • ${new Date(last.timestamp).toLocaleTimeString()}`
+            ? `Impuls #${last.event_cnt} • ${new Date(last.timestamp).toLocaleTimeString()}`
             : `Próg: ${st.thresholds[String(ch)]} V | Zbocze: ${st.edges[String(ch)]}`;
         card.innerHTML = `
             <div class="ch-name">KANAŁ WEJŚCIOWY ${ch}</div>
             <div class="ch-val">${valText}</div>
+            ${exactText ? `<div class="ch-exact">${exactText}</div>` : ""}
             <div class="ch-meta">${metaText}</div>
         `;
         grid.appendChild(card);
@@ -509,8 +538,13 @@ function setChartMode(ctx, mode) {
     document.getElementById(`${ctx}-ctrl-diff`).style.display = mode === "diff" ? "flex" : "none";
     document.getElementById(`${ctx}-ctrl-channel`).style.display = mode === "channel" ? "flex" : "none";
     document.getElementById(`${ctx}-ctrl-stability`).style.display = isStab ? "flex" : "none";
-    document.getElementById(`${ctx}-stab-grid-wrap`).style.display = (mode === "mtie" || mode === "tdev") ? "inline-flex" : "none";
     document.getElementById(`${ctx}-btn-csv-stability`).style.display = isStab ? "inline-flex" : "none";
+
+    // Domyślnie skala logarytmiczna zaznaczona dla MTIE/TDEV, a odznaczona dla zwykłych wykresów
+    const logChk = document.getElementById(`${ctx}-chk-log`);
+    if (logChk) {
+        logChk.checked = (mode === "mtie" || mode === "tdev");
+    }
     plotView(ctx, true);
 }
 
@@ -543,7 +577,7 @@ function renderPairsEditor(ctx) {
             <select onchange="updatePair('${ctx}', ${pair.id}, 'b', Number(this.value))">${optsB}</select>
             <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;color:var(--text);">
                 <input type="checkbox" ${pair.subtractMean ? "checked" : ""} onchange="updatePair('${ctx}', ${pair.id}, 'subtractMean', this.checked)">
-                Odejmij średnią
+                Wyzeruj średnią
             </label>
             ${pairs.length > 1 ? `<button class="sm danger" onclick="removePair('${ctx}', ${pair.id})">×</button>` : ""}
         `;
@@ -584,8 +618,6 @@ function _buildStabilityQuery(ctx) {
     const tau0Mode = document.getElementById(`${ctx}-stab-tau0-mode`).value;
     const tau0 = tau0Mode === "manual" ? document.getElementById(`${ctx}-stab-tau0-val`).value : "auto";
     const removeDrift = document.getElementById(`${ctx}-stab-drift`).checked ? 1 : 0;
-    const grid = document.getElementById(`${ctx}-stab-grid`).value;
-    const mask = document.getElementById(`${ctx}-stab-mask`).value;
 
     const params = new URLSearchParams({
         mode: source,
@@ -594,8 +626,8 @@ function _buildStabilityQuery(ctx) {
         limit: String(limit),
         tau0,
         remove_drift: String(removeDrift),
-        grid,
-        mask,
+        grid: "log",
+        mask: "none",
     });
     if (source === "pair") params.set("input2", ch2);
     if (windowSec > 0) params.set("window_sec", String(windowSec));
@@ -625,8 +657,11 @@ async function plotView(ctx, resetZoom = false) {
     const windowSec = ctx === "main" ? Number(document.getElementById("main-window").value || 0) : 0;
     const windowQs = windowSec > 0 ? `&window_sec=${windowSec}` : "";
     const mode = viewState[ctx].chartMode;
+    const useLog = !!(document.getElementById(`${ctx}-chk-log`) && document.getElementById(`${ctx}-chk-log`).checked);
     const statsBar = document.getElementById(`${ctx}-stats-bar`);
     statsBar.innerHTML = "";
+    const loadingEl = document.getElementById(`${ctx}-loading`);
+    if (loadingEl) loadingEl.classList.add("visible");
 
     try {
         if (mode === "diff") {
@@ -651,22 +686,28 @@ async function plotView(ctx, resetZoom = false) {
                 if (data.count > 0) {
                     const skipped = (data.unmatched_a || 0) + (data.unmatched_b || 0);
                     const skipNote = skipped > 0 ? ` | <span style="color:#fde68a">Niesparowane: ${skipped}</span>` : "";
+                    const meanFmt = formatReadableNs(data.mean_ns);
+                    const stdFmt = formatReadableNs(data.std_ns);
                     const chip = document.createElement("div");
                     chip.className = "stat-chip";
                     chip.innerHTML = `<span style="color:${color};font-weight:700;">CH${p.a}−CH${p.b}</span>: `
-                        + `N=<strong>${data.count}</strong> | `
-                        + `Średnia=<strong>${formatDecimalString(data.mean_ns, 4)} ns</strong> | `
-                        + `Std=<strong>${Number(data.std_ns).toFixed(4)} ns</strong>${skipNote}`;
+                        + `Próbek: <strong>${data.count}</strong> | `
+                        + `Średnia: <strong>${meanFmt.human}</strong> | `
+                        + `Rozrzut (Std): <strong>${stdFmt.human}</strong>${skipNote}`
+                        + `<span class="sub-ns">Dokładna średnia: ${meanFmt.exactNs}</span>`;
                     statsBar.appendChild(chip);
                 }
             }
             chart.setData(series, {
-                yLabel: "Różnica czasu [ns]",
+                yLabel: useLog ? "Różnica czasu [ns] (log)" : "Różnica czasu [ns]",
                 xLabel: "Numer pary próbek",
                 xUnit: "",
                 yUnit: "ns",
                 xScale: "linear",
-                yScale: "linear",
+                yScale: useLog ? "log" : "linear",
+                emptyMessage: useLog
+                    ? "Brak dodatnich wartości do wyświetlenia w skali logarytmicznej (odznacz skalę log)."
+                    : "Brak danych pomiarowych do wyświetlenia.",
                 resetZoom,
             });
             return;
@@ -709,12 +750,15 @@ async function plotView(ctx, resetZoom = false) {
                 }
             }
             chart.setData(series, {
-                yLabel: detrend ? "Odchylenie po detrendingu [ns]" : "Znacznik czasu [ns]",
+                yLabel: (detrend ? "Odchylenie po detrendingu [ns]" : "Znacznik czasu [ns]") + (useLog ? " (log)" : ""),
                 xLabel: "Numer próbki",
                 xUnit: "",
                 yUnit: "ns",
                 xScale: "linear",
-                yScale: "linear",
+                yScale: useLog ? "log" : "linear",
+                emptyMessage: useLog
+                    ? "Brak dodatnich wartości do wyświetlenia w skali logarytmicznej (odznacz skalę log)."
+                    : "Brak danych pomiarowych do wyświetlenia.",
                 resetZoom,
             });
             return;
@@ -732,12 +776,13 @@ async function plotView(ctx, resetZoom = false) {
         if (mode === "tie") {
             const tie = data.tie;
             if (tie.count > 0) {
+                const ptpFmt = formatReadableNs(tie.peak_to_peak_ns);
+                const rmsFmt = formatReadableNs(tie.rms_ns);
                 statsBar.innerHTML = `
-                    <div class="stat-chip">Źródło: <strong>${srcLabel}</strong></div>
-                    <div class="stat-chip">Próbek: <strong>${tie.count}</strong> (τ₀=${data.tau0_s} s)</div>
-                    <div class="stat-chip">Peak-to-Peak: <strong>${formatDecimalString(tie.peak_to_peak_ns, 4)} ns</strong></div>
-                    <div class="stat-chip">RMS: <strong>${formatDecimalString(tie.rms_ns, 4)} ns</strong></div>
-                    ${tie.slope_ns_per_s ? `<div class="stat-chip">Usunięty dryft: <strong>${formatDecimalString(tie.slope_ns_per_s, 6)} ns/s</strong></div>` : ""}
+                    <div class="stat-chip">Źródło: <strong>${srcLabel}</strong> (N=${tie.count}, τ₀=${data.tau0_s} s)</div>
+                    <div class="stat-chip">Rozpiętość (max−min): <strong>${ptpFmt.human}</strong><span class="sub-ns">${ptpFmt.exactNs}</span></div>
+                    <div class="stat-chip">RMS: <strong>${rmsFmt.human}</strong><span class="sub-ns">${rmsFmt.exactNs}</span></div>
+                    ${tie.slope_ns_per_s ? `<div class="stat-chip">Usunięty dryft: <strong>${formatDecimalString(tie.slope_ns_per_s, 4)} ns/s</strong></div>` : ""}
                     ${skippedChip}
                 `;
             }
@@ -756,12 +801,14 @@ async function plotView(ctx, resetZoom = false) {
                 ],
                 {
                     xLabel: "Czas t [s]",
-                    yLabel: "TIE [ns]",
+                    yLabel: useLog ? "TIE [ns] (log)" : "TIE [ns]",
                     xUnit: "s",
                     yUnit: "ns",
                     xScale: "linear",
-                    yScale: "linear",
-                    emptyMessage: "Za mało danych do obliczenia TIE.",
+                    yScale: useLog ? "log" : "linear",
+                    emptyMessage: useLog
+                        ? "Brak dodatnich wartości TIE dla skali logarytmicznej (odznacz skalę log)."
+                        : "Za mało danych do obliczenia TIE.",
                     resetZoom,
                 }
             );
@@ -769,7 +816,9 @@ async function plotView(ctx, resetZoom = false) {
         }
 
         if (mode === "mtie") {
-            const mtiePts = (data.mtie || []).filter((p) => p.value_ns > 0 && p.tau_s > 0);
+            const mtiePts = useLog
+                ? (data.mtie || []).filter((p) => p.value_ns > 0 && p.tau_s > 0)
+                : (data.mtie || []);
             const series = [
                 {
                     id: "mtie-series",
@@ -782,43 +831,32 @@ async function plotView(ctx, resetZoom = false) {
                     })),
                 },
             ];
-            if (data.masks && data.masks.mtie && data.masks.mtie.points.length > 0) {
-                series.push({
-                    id: "mtie-mask",
-                    name: data.masks.mtie.label,
-                    color: "#ef4444",
-                    dashed: true,
-                    points: data.masks.mtie.points.map((pt) => ({
-                        x: pt.tau_s,
-                        y: pt.limit_ns,
-                        meta: { xTitle: "Okno τ" },
-                    })),
-                });
-            }
             if (mtiePts.length > 0) {
                 const maxMtie = mtiePts[mtiePts.length - 1];
+                const mtieFmt = formatReadableNs(maxMtie.mtie_ns);
                 statsBar.innerHTML = `
-                    <div class="stat-chip">Źródło: <strong>${srcLabel}</strong></div>
-                    <div class="stat-chip">Próbek: <strong>${data.sample_count}</strong> (τ₀=${data.tau0_s} s)</div>
-                    <div class="stat-chip">MTIE max (τ=${maxMtie.tau_s}s): <strong>${formatDecimalString(maxMtie.mtie_ns, 4)} ns</strong></div>
+                    <div class="stat-chip">Źródło: <strong>${srcLabel}</strong> (N=${data.sample_count})</div>
+                    <div class="stat-chip">Najgorszy rozjazd MTIE (τ=${maxMtie.tau_s}s): <strong>${mtieFmt.human}</strong><span class="sub-ns">${mtieFmt.exactNs}</span></div>
                     ${skippedChip}
                 `;
             }
             chart.setData(series, {
-                xLabel: "Interwał obserwacji τ [s] (skala log)",
-                yLabel: "MTIE(τ) [ns] (skala log)",
+                xLabel: useLog ? "Interwał obserwacji τ [s] (log)" : "Interwał obserwacji τ [s]",
+                yLabel: useLog ? "MTIE(τ) [ns] (log)" : "MTIE(τ) [ns]",
                 xUnit: "s",
                 yUnit: "ns",
-                xScale: "log",
-                yScale: "log",
-                emptyMessage: "Wymagane min. 2 próbki o niezerowym rozrzucie do wykresu MTIE (log-log).",
+                xScale: useLog ? "log" : "linear",
+                yScale: useLog ? "log" : "linear",
+                emptyMessage: "Wymagane min. 2 próbki do wykresu MTIE.",
                 resetZoom,
             });
             return;
         }
 
         if (mode === "tdev") {
-            const tdevPts = (data.tdev || []).filter((p) => p.value_ns > 0 && p.tau_s > 0);
+            const tdevPts = useLog
+                ? (data.tdev || []).filter((p) => p.value_ns > 0 && p.tau_s > 0)
+                : (data.tdev || []);
             const series = [
                 {
                     id: "tdev-series",
@@ -831,42 +869,30 @@ async function plotView(ctx, resetZoom = false) {
                     })),
                 },
             ];
-            if (data.masks && data.masks.tdev && data.masks.tdev.points.length > 0) {
-                series.push({
-                    id: "tdev-mask",
-                    name: data.masks.tdev.label,
-                    color: "#ef4444",
-                    dashed: true,
-                    points: data.masks.tdev.points.map((pt) => ({
-                        x: pt.tau_s,
-                        y: pt.limit_ns,
-                        meta: { xTitle: "Okno τ" },
-                    })),
-                });
-            }
             if (tdevPts.length > 0) {
                 const minTdev = tdevPts.reduce((a, b) => (a.value_ns < b.value_ns ? a : b));
+                const tdevFmt = formatReadableNs(minTdev.tdev_ns);
                 statsBar.innerHTML = `
-                    <div class="stat-chip">Źródło: <strong>${srcLabel}</strong></div>
-                    <div class="stat-chip">Próbek: <strong>${data.sample_count}</strong> (τ₀=${data.tau0_s} s)</div>
-                    <div class="stat-chip">Punktów τ: <strong>${tdevPts.length}</strong></div>
-                    <div class="stat-chip">Min TDEV (τ=${minTdev.tau_s}s): <strong>${formatDecimalString(minTdev.tdev_ns, 4)} ns</strong></div>
+                    <div class="stat-chip">Źródło: <strong>${srcLabel}</strong> (N=${data.sample_count})</div>
+                    <div class="stat-chip">Najlepsza stabilność TDEV (τ=${minTdev.tau_s}s): <strong>${tdevFmt.human}</strong><span class="sub-ns">${tdevFmt.exactNs}</span></div>
                     ${skippedChip}
                 `;
             }
             chart.setData(series, {
-                xLabel: "Interwał uśredniania τ [s] (skala log)",
-                yLabel: "TDEV(τ) [ns] (skala log)",
+                xLabel: useLog ? "Interwał uśredniania τ [s] (log)" : "Interwał uśredniania τ [s]",
+                yLabel: useLog ? "TDEV(τ) [ns] (log)" : "TDEV(τ) [ns]",
                 xUnit: "s",
                 yUnit: "ns",
-                xScale: "log",
-                yScale: "log",
+                xScale: useLog ? "log" : "linear",
+                yScale: useLog ? "log" : "linear",
                 emptyMessage: "Wymagane min. 4 próbki do obliczenia TDEV (N >= 3n + 1).",
                 resetZoom,
             });
         }
     } catch (err) {
         showToast(err.message, "error");
+    } finally {
+        if (loadingEl) loadingEl.classList.remove("visible");
     }
 }
 
@@ -875,7 +901,7 @@ function toggleAutoUpdate() {
     if (viewState.autoUpdateTimer) {
         clearInterval(viewState.autoUpdateTimer);
         viewState.autoUpdateTimer = null;
-        btn.textContent = "Start Auto-odświeżanie";
+        btn.textContent = "Auto-odświeżanie";
         btn.classList.remove("primary");
     } else {
         plotView("main", false);
@@ -884,7 +910,7 @@ function toggleAutoUpdate() {
                 plotView("main", false);
             }
         }, 2000);
-        btn.textContent = "Stop Auto-odświeżanie";
+        btn.textContent = "Stop auto-odświeżania";
         btn.classList.add("primary");
     }
 }

@@ -102,6 +102,17 @@ class TDCController:
         self._stop_event = threading.Event()
         self._meas_thread: Optional[threading.Thread] = None
 
+        # Domknij ewentualne osierocone sesje 'running' pozostałe po awarii / restarcie serwera
+        try:
+            recovered = self.storage.recover_orphaned_sessions()
+            if recovered > 0:
+                logger.warning(
+                    "[Controller] Oznaczono %d niedomkniętych sesji 'running' jako przerwane po restarcie.",
+                    recovered,
+                )
+        except Exception as exc:
+            logger.warning("[Controller] Błąd odzyskiwania osieroconych sesji: %s", exc)
+
         if auto_connect:
             try:
                 self.connect()

@@ -15,7 +15,14 @@ import io
 import math
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover
+    np = None
+
 from core.parser import DECIMAL_PREC, decimal_to_plain_str, pair_samples_by_time
+
+FAST_NUMPY_THRESHOLD = 500
 
 
 def _to_decimal(val: Any) -> Decimal:
@@ -256,6 +263,34 @@ def _sliding_mtie_for_m(values: Sequence[Decimal], m: int) -> Decimal:
     return best
 
 
+def _sliding_mtie_float_for_m(values: Sequence[float], m: int) -> float:
+    """Szybki wariant O(N) kolejki monotonicznej dla dużych serii (>500 próbek) już po odjęciu x0 w Decimal."""
+    window_len = m + 1
+    max_q: deque[int] = deque()
+    min_q: deque[int] = deque()
+    best = 0.0
+
+    for i, val in enumerate(values):
+        while max_q and values[max_q[-1]] <= val:
+            max_q.pop()
+        max_q.append(i)
+        if max_q[0] <= i - window_len:
+            max_q.popleft()
+
+        while min_q and values[min_q[-1]] >= val:
+            min_q.pop()
+        min_q.append(i)
+        if min_q[0] <= i - window_len:
+            min_q.popleft()
+
+        if i >= m:
+            span = values[max_q[0]] - values[min_q[0]]
+            if span > best:
+                best = span
+
+    return best
+
+
 def compute_mtie(
     phase_ns: Sequence[Decimal],
     tau0_s: float = 1.0,
@@ -268,6 +303,24 @@ def compute_mtie(
 
     multipliers = build_tau_multipliers(n - 1, grid=grid)
     results: List[Dict[str, Any]] = []
+
+    if n > FAST_NUMPY_THRESHOLD:
+        with localcontext() as ctx:
+            ctx.prec = DECIMAL_PREC
+            x0 = phase_ns[0]
+            shifted = [float(v - x0) for v in phase_ns]
+        for m in multipliers:
+            val_f = _sliding_mtie_float_for_m(shifted, m)
+            results.append(
+                {
+                    "n": m,
+                    "tau_s": round(m * tau0_s, 9),
+                    "mtie_ns": decimal_to_plain_str(Decimal(f"{val_f:.9f}")),
+                    "value_ns": val_f,
+                }
+            )
+        return results
+
     with localcontext() as ctx:
         ctx.prec = DECIMAL_PREC
         for m in multipliers:
@@ -289,10 +342,10 @@ def compute_tdev(
     grid: str = "log",
 ) -> List[Dict[str, Any]]:
     """
-    Oblicza overlapping TDEV(tau) [ns] zgodnie z ITU-T G.810 / IEEE 1139:
-      TDEV(n*tau0) = sqrt( (1 / (6 * n^2 * (N - 3n + 1))) *
-                           sum_{j=0}^{N-3n} (S[j+3n] - 3*S[j+2n] + 3*S[j+n] - S[j])^2 )
-    gdzie S[k] = sum_{i=0}^{k-1} (x_i - x_0). Wymaga N >= 4.
+    Oblicza overlapping TDEV(tau) [ns] zgodnie z ITU-T G.810 / IEEE 1139.
+    Dla krótkich serii (<=500) liczy całkowicie w 35-cyfrowym Decimal;
+    dla długich serii (>500, np. 24h = 86 400 próbek) używa wektorowych sum prefiksowych NumPy
+    na wartościach przesuniętych o x0 w Decimal (precyzja pod-femtosekundowa i czas < 0,1 s).
     """
     n_samples = len(phase_ns)
     max_m = (n_samples - 1) // 3
@@ -302,15 +355,46 @@ def compute_tdev(
     multipliers = build_tau_multipliers(max_m, grid=grid)
     results: List[Dict[str, Any]] = []
 
+    if n_samples > FAST_NUMPY_THRESHOLD and np is not None:
+        with localcontext() as ctx:
+            ctx.prec = DECIMAL_PREC
+            x0 = phase_ns[0]
+            shifted = np.fromiter((float(v - x0) for v in phase_ns), dtype=np.float64, count=n_samples)
+
+        prefix = np.empty(n_samples + 1, dtype=np.float64)
+        prefix[0] = 0.0
+        np.cumsum(shifted, out=prefix[1:])
+
+        for m in multipliers:
+            terms = n_samples - 3 * m + 1
+            if terms <= 0:
+                continue
+            inner = (
+                prefix[3 * m : 3 * m + terms]
+                - 3.0 * prefix[2 * m : 2 * m + terms]
+                + 3.0 * prefix[m : m + terms]
+                - prefix[:terms]
+            )
+            var = float(np.dot(inner, inner)) / (6.0 * (m * m) * terms)
+            tdev_f = math.sqrt(var) if var > 0.0 else 0.0
+            results.append(
+                {
+                    "n": m,
+                    "tau_s": round(m * tau0_s, 9),
+                    "tdev_ns": decimal_to_plain_str(Decimal(f"{tdev_f:.9f}")),
+                    "value_ns": tdev_f,
+                }
+            )
+        return results
+
     with localcontext() as ctx:
         ctx.prec = DECIMAL_PREC
-        # Przesunięcie o x0 minimalizuje wielkość sum prefiksowych
         x0 = phase_ns[0]
-        prefix: List[Decimal] = [Decimal("0")] * (n_samples + 1)
+        prefix_dec: List[Decimal] = [Decimal("0")] * (n_samples + 1)
         acc = Decimal("0")
         for idx, val in enumerate(phase_ns):
             acc += val - x0
-            prefix[idx + 1] = acc
+            prefix_dec[idx + 1] = acc
 
         three = Decimal(3)
         six = Decimal(6)
@@ -323,7 +407,7 @@ def compute_tdev(
             m2 = 2 * m
             m3 = 3 * m
             for j in range(terms):
-                inner = prefix[j + m3] - three * prefix[j + m2] + three * prefix[j + m] - prefix[j]
+                inner = prefix_dec[j + m3] - three * prefix_dec[j + m2] + three * prefix_dec[j + m] - prefix_dec[j]
                 sum_sq += inner * inner
 
             denom = six * Decimal(m * m) * Decimal(terms)

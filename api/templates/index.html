@@ -91,112 +91,103 @@
             </section>
 
             <section class="card">
-                <h2>Bieżące odczyty na żywo (pełna precyzja Decimal [ns])</h2>
+                <h2>Bieżące odczyty na żywo</h2>
                 <div class="ch-live-grid" id="live-cards"></div>
             </section>
 
             <section class="card" id="main-charts-card">
                 <h2>
-                    <span>Wykresy Bieżącego Zakresu (Offline, ns)</span>
-                    <span style="font-size:0.78rem;color:var(--muted);font-weight:400;">Przeciągnij = zoom • Kółko = zoom • Podwójne kliknięcie = reset</span>
+                    <span>Wykresy Bieżącego Pomiaru</span>
+                    <span style="font-size:0.76rem;color:var(--muted);font-weight:400;">Przeciągnij = zoom • Podwójne kliknięcie = reset</span>
                 </h2>
 
-                <!-- Tryb wykresu -->
-                <div class="row">
+                <!-- Podstawowe zakładki i szybki pasek sterowania -->
+                <div class="row" style="justify-content:space-between;">
                     <div class="tabs">
-                        <button id="main-tab-diff" class="tab-btn active" onclick="setChartMode('main', 'diff')">Różnice par (A − B)</button>
-                        <button id="main-tab-channel" class="tab-btn" onclick="setChartMode('main', 'channel')">Kanały / Detrending</button>
-                        <button id="main-tab-tie" class="tab-btn" onclick="setChartMode('main', 'tie')">TIE</button>
-                        <button id="main-tab-mtie" class="tab-btn" onclick="setChartMode('main', 'mtie')">MTIE (log-log)</button>
-                        <button id="main-tab-tdev" class="tab-btn" onclick="setChartMode('main', 'tdev')">TDEV (log-log)</button>
+                        <button id="main-tab-diff" class="tab-btn active" onclick="setChartMode('main', 'diff')">Różnica (A − B)</button>
+                        <button id="main-tab-channel" class="tab-btn" onclick="setChartMode('main', 'channel')">Kanały</button>
+                        <button id="main-tab-mtie" class="tab-btn" onclick="setChartMode('main', 'mtie')">MTIE</button>
+                        <button id="main-tab-tdev" class="tab-btn" onclick="setChartMode('main', 'tdev')">TDEV</button>
+                    </div>
+
+                    <div class="row" style="margin:0;">
+                        <select id="main-window" onchange="plotView('main', true)" title="Zakres czasu">
+                            <option value="0" selected>Cała sesja</option>
+                            <option value="300">Ostatnie 5 min</option>
+                            <option value="900">Ostatnie 15 min</option>
+                            <option value="3600">Ostatnia 1 godz.</option>
+                        </select>
+                        <select id="main-limit" onchange="plotView('main', true)" title="Liczba próbek">
+                            <option value="100">100 próbek</option>
+                            <option value="500" selected>500 próbek</option>
+                            <option value="2000">2000 próbek</option>
+                            <option value="0">Wszystkie</option>
+                        </select>
+                        <button class="primary sm" onclick="plotView('main', false)">Odśwież</button>
+                        <button id="btn-auto-update" class="sm" onclick="toggleAutoUpdate()">Auto-odświeżanie</button>
+                        <button class="sm" onclick="exportChartPng('main')">Zapisz PNG</button>
                     </div>
                 </div>
 
-                <!-- Wybór zakresu: domyślnie aktualny pomiar + okno / limit -->
+                <!-- Podstawowe kontrolki zależne od zakładki -->
                 <div class="row">
-                    <label for="main-window">Zakres czasu:</label>
-                    <select id="main-window" onchange="plotView('main', true)">
-                        <option value="0" selected>Cała bieżąca sesja</option>
-                        <option value="60">Ostatnia 1 min</option>
-                        <option value="300">Ostatnie 5 min</option>
-                        <option value="900">Ostatnie 15 min</option>
-                        <option value="3600">Ostatnia 1 godz.</option>
-                    </select>
+                    <div id="main-ctrl-diff" class="row" style="margin:0;">
+                        <div id="main-pairs-list" class="row" style="margin:0;"></div>
+                    </div>
 
-                    <label for="main-limit">Próbek:</label>
-                    <select id="main-limit" onchange="plotView('main', true)">
-                        <option value="100">100</option>
-                        <option value="500" selected>500</option>
-                        <option value="2000">2000</option>
-                        <option value="0">Wszystkie</option>
-                    </select>
+                    <div id="main-ctrl-channel" class="row" style="display:none;margin:0;">
+                        <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;color:var(--text);">
+                            <input type="checkbox" id="main-chk-detrend" checked onchange="plotView('main', true)">
+                            Pokaż odchylenie od 1 s (czytelny dryft zamiast rosnącej prostej)
+                        </label>
+                    </div>
 
-                    <button class="primary sm" onclick="plotView('main', false)">Rysuj (Plot)</button>
-                    <button id="btn-auto-update" class="sm" onclick="toggleAutoUpdate()">Start Auto-odświeżanie</button>
-                    <button class="sm" onclick="charts.main.resetZoom()">Reset Zoom</button>
-                    <button class="sm" onclick="exportChartPng('main')">Zapisz PNG</button>
-                    <button id="main-btn-csv-stability" class="sm" style="display:none;" onclick="exportStabilityCsv('main')">Eksport CSV (TIE/MTIE/TDEV)</button>
-                </div>
+                    <div id="main-ctrl-stability" class="row" style="display:none;margin:0;">
+                        <label>Kanały:</label>
+                        <select id="main-stab-ch1" onchange="plotView('main', true)"></select>
+                        <span id="main-stab-ch2-wrap">
+                            <span>−</span>
+                            <select id="main-stab-ch2" onchange="plotView('main', true)"></select>
+                        </span>
+                    </div>
 
-                <!-- Kontrolki dla Różnic A-B -->
-                <div id="main-ctrl-diff" class="row">
-                    <div id="main-pairs-list" class="row" style="margin:0;"></div>
-                    <button class="sm" onclick="addPair('main')">+ Dodaj parę</button>
-                </div>
-
-                <!-- Kontrolki dla Kanały/Detrending -->
-                <div id="main-ctrl-channel" class="row" style="display:none;">
-                    <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;color:var(--text);">
-                        <input type="checkbox" id="main-chk-detrend" onchange="plotView('main', true)">
-                        Usuń trend okresowy (Detrending − n × 1 s)
+                    <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;color:var(--text);margin-left:auto;">
+                        <input type="checkbox" id="main-chk-log" onchange="plotView('main', true)">
+                        Skala logarytmiczna
                     </label>
                 </div>
 
-                <!-- Kontrolki dla TIE / MTIE / TDEV -->
-                <div id="main-ctrl-stability" class="row" style="display:none;">
-                    <label>Źródło:</label>
-                    <select id="main-stab-source" onchange="onStabilitySourceChange('main')">
-                        <option value="pair" selected>Para kanałów (A − B)</option>
-                        <option value="channel">Pojedynczy kanał</option>
-                    </select>
-                    <label>CH A:</label>
-                    <select id="main-stab-ch1" onchange="plotView('main', true)"></select>
-                    <span id="main-stab-ch2-wrap">
-                        <label>CH B:</label>
-                        <select id="main-stab-ch2" onchange="plotView('main', true)"></select>
-                    </span>
-
-                    <label>Krok τ₀ [s]:</label>
-                    <select id="main-stab-tau0-mode" onchange="onTau0ModeChange('main')">
-                        <option value="auto" selected>Auto</option>
-                        <option value="manual">Ręczny</option>
-                    </select>
-                    <input type="number" step="0.001" min="0.000001" id="main-stab-tau0-val" value="1.0" style="width:85px;display:none;" onchange="plotView('main', true)">
-
-                    <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;color:var(--text);">
-                        <input type="checkbox" id="main-stab-drift" onchange="plotView('main', true)">
-                        Usuń dryft liniowy
-                    </label>
-
-                    <span id="main-stab-grid-wrap">
-                        <label>Siatka τ:</label>
-                        <select id="main-stab-grid" onchange="plotView('main', true)">
-                            <option value="log" selected>Logarytmiczna</option>
-                            <option value="octave">Oktawy (2ⁿ)</option>
-                            <option value="decade">Dekady (1-2-5)</option>
+                <!-- Opcje zaawansowane — domyślnie zwinięte, żeby nie przytłaczać ekranu -->
+                <details class="advanced-panel">
+                    <summary>⚙ Opcje zaawansowane (TIE, krok τ₀, wiele par, eksport analizy)</summary>
+                    <div class="row">
+                        <button id="main-tab-tie" class="tab-btn sm" onclick="setChartMode('main', 'tie')">Wykres TIE</button>
+                        <button class="sm" onclick="addPair('main')">+ Dodaj kolejną parę</button>
+                        <button class="sm" onclick="charts.main.resetZoom()">Reset Zoom</button>
+                        <button id="main-btn-csv-stability" class="sm" style="display:none;" onclick="exportStabilityCsv('main')">Pobierz tabelę CSV (TIE/MTIE/TDEV)</button>
+                    </div>
+                    <div class="row">
+                        <label>Źródło (MTIE/TDEV/TIE):</label>
+                        <select id="main-stab-source" onchange="onStabilitySourceChange('main')">
+                            <option value="pair" selected>Para kanałów (A − B)</option>
+                            <option value="channel">Pojedynczy kanał</option>
                         </select>
-                        <label>Maska ITU-T:</label>
-                        <select id="main-stab-mask" onchange="plotView('main', true)">
-                            <option value="none" selected>Brak</option>
-                            <option value="prc">PRC (G.811)</option>
-                            <option value="prtc_a">PRTC-A (G.8272)</option>
-                            <option value="prtc_b">PRTC-B (G.8272)</option>
+                        <label>Krok τ₀ [s]:</label>
+                        <select id="main-stab-tau0-mode" onchange="onTau0ModeChange('main')">
+                            <option value="auto" selected>Auto</option>
+                            <option value="manual">Ręczny</option>
                         </select>
-                    </span>
-                </div>
+                        <input type="number" step="0.001" min="0.000001" id="main-stab-tau0-val" value="1.0" style="width:85px;display:none;" onchange="plotView('main', true)">
+                        <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;color:var(--text);">
+                            <input type="checkbox" id="main-stab-drift" onchange="plotView('main', true)">
+                            Usuń dryft liniowy
+                        </label>
+                    </div>
+                </details>
 
                 <div class="stats-bar" id="main-stats-bar"></div>
                 <div class="chart-wrapper">
+                    <div class="chart-loading" id="main-loading">Przeliczanie wykresu...</div>
                     <canvas id="main-chart"></canvas>
                     <div class="chart-tooltip" id="main-tooltip"></div>
                 </div>
@@ -364,86 +355,83 @@
                 <div id="archive-error-box" style="display:none;"></div>
                 <div id="archive-txt-files" class="files-list"></div>
 
-                <div class="row" style="margin-top:12px;">
+                <div class="row" style="margin-top:12px;justify-content:space-between;">
                     <div class="tabs">
-                        <button id="archive-tab-diff" class="tab-btn active" onclick="setChartMode('archive', 'diff')">Różnice par (A − B)</button>
-                        <button id="archive-tab-channel" class="tab-btn" onclick="setChartMode('archive', 'channel')">Kanały / Detrending</button>
-                        <button id="archive-tab-tie" class="tab-btn" onclick="setChartMode('archive', 'tie')">TIE</button>
-                        <button id="archive-tab-mtie" class="tab-btn" onclick="setChartMode('archive', 'mtie')">MTIE (log-log)</button>
-                        <button id="archive-tab-tdev" class="tab-btn" onclick="setChartMode('archive', 'tdev')">TDEV (log-log)</button>
+                        <button id="archive-tab-diff" class="tab-btn active" onclick="setChartMode('archive', 'diff')">Różnica (A − B)</button>
+                        <button id="archive-tab-channel" class="tab-btn" onclick="setChartMode('archive', 'channel')">Kanały</button>
+                        <button id="archive-tab-mtie" class="tab-btn" onclick="setChartMode('archive', 'mtie')">MTIE</button>
+                        <button id="archive-tab-tdev" class="tab-btn" onclick="setChartMode('archive', 'tdev')">TDEV</button>
+                    </div>
+
+                    <div class="row" style="margin:0;">
+                        <select id="archive-limit" onchange="plotView('archive', true)" title="Liczba próbek">
+                            <option value="200">200 próbek</option>
+                            <option value="1000" selected>1000 próbek</option>
+                            <option value="5000">5000 próbek</option>
+                            <option value="0">Wszystkie</option>
+                        </select>
+                        <button class="primary sm" onclick="plotView('archive', false)">Odśwież</button>
+                        <button class="sm" onclick="exportChartPng('archive')">Zapisz PNG</button>
                     </div>
                 </div>
 
                 <div class="row">
-                    <label for="archive-limit">Próbek:</label>
-                    <select id="archive-limit" onchange="plotView('archive', true)">
-                        <option value="200">200</option>
-                        <option value="1000" selected>1000</option>
-                        <option value="5000">5000</option>
-                        <option value="0">Wszystkie</option>
-                    </select>
-                    <button class="primary sm" onclick="plotView('archive', false)">Przelicz / Rysuj</button>
-                    <button class="sm" onclick="charts.archive.resetZoom()">Reset Zoom</button>
-                    <button class="sm" onclick="exportChartPng('archive')">Zapisz PNG</button>
-                    <button id="archive-btn-csv-stability" class="sm" style="display:none;" onclick="exportStabilityCsv('archive')">Eksport CSV (TIE/MTIE/TDEV)</button>
-                </div>
+                    <div id="archive-ctrl-diff" class="row" style="margin:0;">
+                        <div id="archive-pairs-list" class="row" style="margin:0;"></div>
+                    </div>
 
-                <div id="archive-ctrl-diff" class="row">
-                    <div id="archive-pairs-list" class="row" style="margin:0;"></div>
-                    <button class="sm" onclick="addPair('archive')">+ Dodaj parę</button>
-                </div>
+                    <div id="archive-ctrl-channel" class="row" style="display:none;margin:0;">
+                        <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;color:var(--text);">
+                            <input type="checkbox" id="archive-chk-detrend" checked onchange="plotView('archive', true)">
+                            Pokaż odchylenie od 1 s (czytelny dryft zamiast rosnącej prostej)
+                        </label>
+                    </div>
 
-                <div id="archive-ctrl-channel" class="row" style="display:none;">
-                    <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;color:var(--text);">
-                        <input type="checkbox" id="archive-chk-detrend" onchange="plotView('archive', true)">
-                        Usuń trend okresowy (Detrending − n × 1 s)
+                    <div id="archive-ctrl-stability" class="row" style="display:none;margin:0;">
+                        <label>Kanały:</label>
+                        <select id="archive-stab-ch1" onchange="plotView('archive', true)"></select>
+                        <span id="archive-stab-ch2-wrap">
+                            <span>−</span>
+                            <select id="archive-stab-ch2" onchange="plotView('archive', true)"></select>
+                        </span>
+                    </div>
+
+                    <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;color:var(--text);margin-left:auto;">
+                        <input type="checkbox" id="archive-chk-log" onchange="plotView('archive', true)">
+                        Skala logarytmiczna
                     </label>
                 </div>
 
-                <div id="archive-ctrl-stability" class="row" style="display:none;">
-                    <label>Źródło:</label>
-                    <select id="archive-stab-source" onchange="onStabilitySourceChange('archive')">
-                        <option value="pair" selected>Para kanałów (A − B)</option>
-                        <option value="channel">Pojedynczy kanał</option>
-                    </select>
-                    <label>CH A:</label>
-                    <select id="archive-stab-ch1" onchange="plotView('archive', true)"></select>
-                    <span id="archive-stab-ch2-wrap">
-                        <label>CH B:</label>
-                        <select id="archive-stab-ch2" onchange="plotView('archive', true)"></select>
-                    </span>
-
-                    <label>Krok τ₀ [s]:</label>
-                    <select id="archive-stab-tau0-mode" onchange="onTau0ModeChange('archive')">
-                        <option value="auto" selected>Auto</option>
-                        <option value="manual">Ręczny</option>
-                    </select>
-                    <input type="number" step="0.001" min="0.000001" id="archive-stab-tau0-val" value="1.0" style="width:85px;display:none;" onchange="plotView('archive', true)">
-
-                    <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;color:var(--text);">
-                        <input type="checkbox" id="archive-stab-drift" onchange="plotView('archive', true)">
-                        Usuń dryft liniowy
-                    </label>
-
-                    <span id="archive-stab-grid-wrap">
-                        <label>Siatka τ:</label>
-                        <select id="archive-stab-grid" onchange="plotView('archive', true)">
-                            <option value="log" selected>Logarytmiczna</option>
-                            <option value="octave">Oktawy (2ⁿ)</option>
-                            <option value="decade">Dekady (1-2-5)</option>
+                <details class="advanced-panel">
+                    <summary>⚙ Opcje zaawansowane (TIE, krok τ₀, wiele par, eksport analizy)</summary>
+                    <div class="row">
+                        <button id="archive-tab-tie" class="tab-btn sm" onclick="setChartMode('archive', 'tie')">Wykres TIE</button>
+                        <button class="sm" onclick="addPair('archive')">+ Dodaj kolejną parę</button>
+                        <button class="sm" onclick="charts.archive.resetZoom()">Reset Zoom</button>
+                        <button id="archive-btn-csv-stability" class="sm" style="display:none;" onclick="exportStabilityCsv('archive')">Pobierz tabelę CSV (TIE/MTIE/TDEV)</button>
+                    </div>
+                    <div class="row">
+                        <label>Źródło (MTIE/TDEV/TIE):</label>
+                        <select id="archive-stab-source" onchange="onStabilitySourceChange('archive')">
+                            <option value="pair" selected>Para kanałów (A − B)</option>
+                            <option value="channel">Pojedynczy kanał</option>
                         </select>
-                        <label>Maska ITU-T:</label>
-                        <select id="archive-stab-mask" onchange="plotView('archive', true)">
-                            <option value="none" selected>Brak</option>
-                            <option value="prc">PRC (G.811)</option>
-                            <option value="prtc_a">PRTC-A (G.8272)</option>
-                            <option value="prtc_b">PRTC-B (G.8272)</option>
+                        <label>Krok τ₀ [s]:</label>
+                        <select id="archive-stab-tau0-mode" onchange="onTau0ModeChange('archive')">
+                            <option value="auto" selected>Auto</option>
+                            <option value="manual">Ręczny</option>
                         </select>
-                    </span>
-                </div>
+                        <input type="number" step="0.001" min="0.000001" id="archive-stab-tau0-val" value="1.0" style="width:85px;display:none;" onchange="plotView('archive', true)">
+                        <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;color:var(--text);">
+                            <input type="checkbox" id="archive-stab-drift" onchange="plotView('archive', true)">
+                            Usuń dryft liniowy
+                        </label>
+                    </div>
+                </details>
 
                 <div class="stats-bar" id="archive-stats-bar"></div>
                 <div class="chart-wrapper">
+                    <div class="chart-loading" id="archive-loading">Przeliczanie wykresu...</div>
                     <canvas id="archive-chart"></canvas>
                     <div class="chart-tooltip" id="archive-tooltip"></div>
                 </div>

@@ -333,8 +333,36 @@ button:disabled, input:disabled, select:disabled {
     text-align: center;
 }
 .live-card .ch-name { font-size: 0.8rem; color: var(--muted); font-weight: 600; }
-.live-card .ch-val { font-size: 1.08rem; font-weight: 700; color: var(--accent); margin: 6px 0; font-family: ui-monospace, Consolas, monospace; word-break: break-all; }
-.live-card .ch-meta { font-size: 0.76rem; color: var(--muted); }
+.live-card .ch-val { font-size: 1.3rem; font-weight: 700; color: var(--accent); margin: 5px 0 2px; font-family: ui-monospace, Consolas, monospace; }
+.live-card .ch-exact { font-size: 0.76rem; color: #cbd5e1; font-family: ui-monospace, Consolas, monospace; margin-bottom: 4px; word-break: break-all; }
+.live-card .ch-meta { font-size: 0.74rem; color: var(--muted); }
+
+details.advanced-panel {
+    margin: 6px 0 10px;
+    background: rgba(15, 23, 42, 0.55);
+    border: 1px dashed var(--border);
+    border-radius: 8px;
+    padding: 6px 12px;
+}
+details.advanced-panel > summary {
+    cursor: pointer;
+    font-size: 0.82rem;
+    font-weight: 600;
+    color: var(--muted);
+    user-select: none;
+    list-style: none;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+details.advanced-panel > summary:hover { color: var(--accent); }
+details.advanced-panel[open] > summary { color: var(--accent); margin-bottom: 10px; }
+.stat-chip .sub-ns {
+    display: block;
+    font-size: 0.72rem;
+    color: var(--muted);
+    font-family: ui-monospace, Consolas, monospace;
+}
 
 .tabs {
     display: flex;
@@ -389,6 +417,21 @@ button:disabled, input:disabled, select:disabled {
     display: block;
     cursor: crosshair;
 }
+.chart-loading {
+    position: absolute;
+    top: 12px;
+    right: 14px;
+    background: rgba(15, 23, 42, 0.92);
+    border: 1px solid var(--accent);
+    color: var(--accent);
+    padding: 5px 11px;
+    border-radius: 999px;
+    font-size: 0.78rem;
+    font-weight: 600;
+    display: none;
+    z-index: 12;
+}
+.chart-loading.visible { display: inline-flex; align-items: center; gap: 6px; }
 .chart-tooltip {
     position: absolute;
     pointer-events: none;
