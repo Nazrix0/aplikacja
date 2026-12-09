@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional
 
 from core.config import ConfigManager
 from core.device import BaseTDCDevice, SerialTDCDevice, list_available_serial_ports
-from core.parser import parse_raw_data
+from core.parser import decimal_to_plain_str, parse_raw_data
 from core.simulator import MockTDCDevice
 from core.storage import MeasurementStorage, utc_now_iso
 
@@ -477,17 +477,15 @@ class TDCController:
         }
 
     def _attempt_reconnect_during_measurement(self, session_id: int) -> None:
-        """Próbuje bezpiecznie ponownie otworzyć port szeregowy i wznowić odczyt bez przerywania sesji."""
+        """Próbuje bezpiecznie ponownie otworzyć port szeregowy bez resetowania licznika sprzętowego."""
         with self._cmd_lock:
             try:
                 self._device.disconnect()
             except Exception:
                 pass
             self._device.connect()
-            try:
+            if isinstance(self._device, MockTDCDevice):
                 self._device.start_measurement(0)
-            except Exception as exc:
-                logger.warning("[Controller] Reconnect: błąd measStart 0: %s", exc)
         self.storage.append_session_error(
             session_id,
             "INFO",
@@ -545,7 +543,7 @@ class TDCController:
                                     self._last_values[m.channel] = {
                                         "timestamp": now_iso,
                                         "raw_hex": m.raw_hex,
-                                        "parsed_value": str(m.parsed_value_ns),
+                                        "parsed_value": decimal_to_plain_str(m.parsed_value_ns),
                                         "value_ns": float(m.parsed_value_ns),
                                         "event_cnt": m.event_cnt,
                                     }

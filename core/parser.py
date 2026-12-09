@@ -122,6 +122,21 @@ def _to_decimal(val: Any) -> Decimal:
     return Decimal(str(val))
 
 
+def decimal_to_plain_str(val: Decimal) -> str:
+    """
+    Konwertuje Decimal na pełny zapis dziesiętny BEZ notacji naukowej (np. '0.000000123' zamiast '1.23E-7'),
+    usuwając zbędne zera na końcu części ułamkowej.
+    """
+    with localcontext() as ctx:
+        ctx.prec = DECIMAL_PREC
+        if val == 0:
+            return "0"
+        s = format(val, "f")
+        if "." in s:
+            s = s.rstrip("0").rstrip(".")
+        return s or "0"
+
+
 def _estimate_median_step_ns(values: Sequence[Decimal]) -> Optional[Decimal]:
     if len(values) < 2:
         return None
@@ -159,7 +174,9 @@ def pair_samples_by_time(
             tolerance = _to_decimal(max_diff_ns)
         else:
             step = _estimate_median_step_ns(vals_a) or _estimate_median_step_ns(vals_b)
-            tolerance = (step * Decimal("0.45")) if step is not None else Decimal("500000000")
+            # 0.55 okresu obejmuje dowolne stałe przesunięcie fazowe (do ±0.5 okresu),
+            # a jednocześnie nadal odrzuca zgubiony impuls (skok o >= 1.0 okresu).
+            tolerance = (step * Decimal("0.55")) if step is not None else Decimal("550000000")
 
         # Pojedyncza para próbek: sparuj bezpośrednio, jeśli mieści się w tolerancji
         paired: List[tuple[Dict[str, Any], Dict[str, Any], Decimal]] = []
@@ -271,7 +288,7 @@ def compute_pair_differences(
                     "timestamp": item["timestamp"],
                     "value_a_ns": item["value_a_ns"],
                     "value_b_ns": item["value_b_ns"],
-                    "diff_ns": str(d),
+                    "diff_ns": decimal_to_plain_str(d),
                     "plot_value_ns": float(display_diff),
                 }
             )
@@ -282,12 +299,12 @@ def compute_pair_differences(
             "unmatched_a": pair_stats["unmatched_a"],
             "unmatched_b": pair_stats["unmatched_b"],
             "tolerance_ns": pair_stats["tolerance_ns"],
-            "mean_ns": str(mean_dec),
+            "mean_ns": decimal_to_plain_str(mean_dec),
             "mean_float": float(mean_dec),
             "std_ns": round(float(std_dec), 6),
-            "std_ns_exact": str(std_dec),
-            "min_ns": str(min_dec),
-            "max_ns": str(max_dec),
+            "std_ns_exact": decimal_to_plain_str(std_dec),
+            "min_ns": decimal_to_plain_str(min_dec),
+            "max_ns": decimal_to_plain_str(max_dec),
             "subtract_mean": subtract_mean,
         }
 
@@ -315,7 +332,7 @@ def compute_detrended(
             enriched = dict(sample)
             enriched["index"] = idx + 1
             enriched["value_float"] = float(val)
-            enriched["detrended_ns"] = str(detrended)
+            enriched["detrended_ns"] = decimal_to_plain_str(detrended)
             enriched["detrended_float"] = float(detrended)
             result.append(enriched)
 

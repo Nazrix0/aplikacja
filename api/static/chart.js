@@ -309,12 +309,12 @@ class TDCChart {
             const xDesc = this.xUnit
                 ? `${this._fmtVal(best.pt.x)} ${this.xUnit}`
                 : `#${best.pt.x}`;
+            const yText = meta.exact ? `${meta.exact} ${this.yUnit}` : `${this._fmtVal(best.pt.y)} ${this.yUnit}`;
             const lines = [
                 `<strong style="color:${best.series.color}">${best.series.name}</strong>`,
                 `${meta.xTitle || "X"}: <strong>${xDesc}</strong>`,
-                `Wartość: <strong>${this._fmtVal(best.pt.y)} ${this.yUnit}</strong>`,
+                `Wartość: <strong>${yText}</strong>`,
             ];
-            if (meta.exact) lines.push(`Decimal: ${meta.exact} ${this.yUnit}`);
             if (meta.timestamp) lines.push(`Czas: ${new Date(meta.timestamp).toLocaleTimeString()}`);
             this.tooltip.innerHTML = lines.join("<br>");
             this.tooltip.style.display = "block";
@@ -331,24 +331,39 @@ class TDCChart {
         this.render();
     }
 
-    _fmtVal(v) {
+    _fmtVal(v, stepHint = null) {
         if (!Number.isFinite(v)) return "-";
         const abs = Math.abs(v);
         if (abs === 0) return "0";
-        if (abs >= 1e6 || abs < 1e-3) return v.toExponential(3);
+        if (stepHint !== null && stepHint > 0 && abs < 1e7) {
+            const dec = Math.max(0, Math.min(6, Math.ceil(-Math.log10(stepHint)) + 1));
+            return v.toFixed(dec);
+        }
+        if (abs >= 1e7 || abs < 1e-4) return v.toExponential(3);
         if (abs >= 1000) return v.toFixed(2);
         if (abs >= 1) return v.toFixed(4);
         return v.toFixed(5);
     }
 
-    _buildAxisTicks(minT, maxT, scale, count) {
+    _buildAxisTicks(minT, maxT, scale, count, allowOffset = false) {
         if (scale !== "log") {
+            const span = Math.abs(maxT - minT);
+            const maxAbs = Math.max(Math.abs(minT), Math.abs(maxT));
+            let offset = 0;
+            // Gdy duże wartości (np. 995 567 413 ns) zmieniają się tylko o ułamek ns,
+            // pokazuj offset u góry osi Y zamiast identycznych etykiet 9.956e+8.
+            if (allowOffset && maxAbs >= 1e5 && span > 0 && span < maxAbs * 1e-2) {
+                offset = Math.trunc(minT);
+            }
+            const step = span / Math.max(1, count);
             const ticks = [];
             for (let i = 0; i <= count; i++) {
                 const v = minT + (i / count) * (maxT - minT);
-                ticks.push({ t: v, label: this._fmtVal(v), major: true });
+                const rel = v - offset;
+                const prefix = offset !== 0 && rel >= 0 ? "+" : "";
+                ticks.push({ t: v, label: prefix + this._fmtVal(rel, step), major: true });
             }
-            return ticks;
+            return { ticks, offset };
         }
         const minExp = Math.floor(minT);
         const maxExp = Math.ceil(maxT);
@@ -371,7 +386,7 @@ class TDCChart {
                 ticks.push({ t: tv, label: this._fmtVal(Math.pow(10, tv)), major: true });
             }
         }
-        return ticks;
+        return { ticks, offset: 0 };
     }
 
     render() {
@@ -395,8 +410,8 @@ class TDCChart {
         // Siatka i etykiety osi
         ctx.font = "11px ui-monospace, Consolas, monospace";
 
-        const yTicks = this._buildAxisTicks(b.yMin, b.yMax, this.yScale, 6);
-        for (const tk of yTicks) {
+        const yAxis = this._buildAxisTicks(b.yMin, b.yMax, this.yScale, 6, true);
+        for (const tk of yAxis.ticks) {
             const py = this._tyToPx(tk.t, b, p);
             ctx.strokeStyle = tk.major ? "#1e293b" : "#141d2e";
             ctx.lineWidth = 1;
@@ -412,9 +427,15 @@ class TDCChart {
                 ctx.fillText(tk.label, p.left - 8, py);
             }
         }
+        if (yAxis.offset !== 0) {
+            ctx.fillStyle = "#38bdf8";
+            ctx.textAlign = "left";
+            ctx.textBaseline = "bottom";
+            ctx.fillText(`Offset Y: ${yAxis.offset >= 0 ? "+" : ""}${yAxis.offset} ${this.yUnit}`, p.left, p.top - 5);
+        }
 
-        const xTicks = this._buildAxisTicks(b.xMin, b.xMax, this.xScale, 8);
-        for (const tk of xTicks) {
+        const xAxis = this._buildAxisTicks(b.xMin, b.xMax, this.xScale, 8, false);
+        for (const tk of xAxis.ticks) {
             const px = this._txToPx(tk.t, b, p);
             ctx.strokeStyle = tk.major ? "#1e293b" : "#141d2e";
             ctx.lineWidth = 1;

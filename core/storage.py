@@ -12,7 +12,7 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, TextIO
 
-from core.parser import ParsedMeasurement
+from core.parser import ParsedMeasurement, decimal_to_plain_str
 
 logger = logging.getLogger(__name__)
 
@@ -209,7 +209,7 @@ class MeasurementStorage:
                 m.ts_fine,
                 m.overflow_count,
                 m.raw_hex,
-                str(m.parsed_value_ns),
+                decimal_to_plain_str(m.parsed_value_ns),
             )
             for m in items
         ]

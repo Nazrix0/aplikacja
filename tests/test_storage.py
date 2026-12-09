@@ -54,13 +54,13 @@ def test_storage_per_user_folders_and_shared_visibility(tmp_path):
         # Pobieranie ostatnich N próbek zwraca je chronologicznie
         ch1 = storage.get_channel_measurements(1, session_id=s1["id"], limit=1, latest=True)
         assert len(ch1) == 1
-        assert ch1[0]["parsed_value"] == "2000000011.250000"
+        assert Decimal(ch1[0]["parsed_value"]) == Decimal("2000000011.25")
 
         # Eksport CSV
         csv_text = storage.export_session_csv(s1["id"])
         assert "parsed_value_ns" in csv_text
         assert "1000000010.123456" in csv_text
-        assert "2000000011.250000" in csv_text
+        assert "2000000011.25" in csv_text
 
         # Usuwanie sesji
         assert storage.delete_session(s2["id"]) is True

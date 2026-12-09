@@ -15,7 +15,7 @@ import io
 import math
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from core.parser import DECIMAL_PREC, pair_samples_by_time
+from core.parser import DECIMAL_PREC, decimal_to_plain_str, pair_samples_by_time
 
 
 def _to_decimal(val: Any) -> Decimal:
@@ -65,7 +65,7 @@ def extract_phase_series_ns(
     with localcontext() as ctx:
         ctx.prec = DECIMAL_PREC
         if samples_b is not None:
-            max_diff_ns = Decimal(str(tau0_s)) * Decimal("1000000000") * Decimal("0.45")
+            max_diff_ns = Decimal(str(tau0_s)) * Decimal("1000000000") * Decimal("0.55")
             paired, pair_stats = pair_samples_by_time(samples_a, samples_b, max_diff_ns=max_diff_ns)
             phase = [diff for _, _, diff in paired]
             timestamps = [sa.get("timestamp") or sb.get("timestamp") for sa, sb, _ in paired]
@@ -155,7 +155,7 @@ def compute_tie(
                     "index": i + 1,
                     "t_s": round(i * tau0_s, 6),
                     "timestamp": timestamps[i] if i < len(timestamps) else None,
-                    "tie_ns": str(v),
+                    "tie_ns": decimal_to_plain_str(v),
                     "value_ns": float(v),
                 }
             )
@@ -163,11 +163,11 @@ def compute_tie(
         return {
             "points": points,
             "count": n,
-            "peak_to_peak_ns": str(ptp),
+            "peak_to_peak_ns": decimal_to_plain_str(ptp),
             "peak_to_peak_float": float(ptp),
-            "rms_ns": str(rms),
+            "rms_ns": decimal_to_plain_str(rms),
             "rms_float": float(rms),
-            "slope_ns_per_s": str(slope_per_s) if remove_drift else None,
+            "slope_ns_per_s": decimal_to_plain_str(slope_per_s) if remove_drift else None,
             "remove_drift": remove_drift,
         }
 
@@ -276,7 +276,7 @@ def compute_mtie(
                 {
                     "n": m,
                     "tau_s": round(m * tau0_s, 9),
-                    "mtie_ns": str(val),
+                    "mtie_ns": decimal_to_plain_str(val),
                     "value_ns": float(val),
                 }
             )
@@ -333,7 +333,7 @@ def compute_tdev(
                 {
                     "n": m,
                     "tau_s": round(m * tau0_s, 9),
-                    "tdev_ns": str(tdev_val),
+                    "tdev_ns": decimal_to_plain_str(tdev_val),
                     "value_ns": float(tdev_val),
                 }
             )

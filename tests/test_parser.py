@@ -9,6 +9,7 @@ from core.parser import (
     compute_detrended,
     compute_pair_differences,
     compute_timestamp_ns,
+    decimal_to_plain_str,
     parse_raw_data,
     parse_raw_frames,
 )
@@ -115,3 +116,22 @@ def test_pair_differences_survives_missing_pulse_and_startup_offset():
     assert res["unmatched_b"] == 1
     assert [p["plot_value_ns"] for p in res["points"]] == [10.0, 11.0, 13.0, 14.0]
     assert Decimal(res["mean_ns"]) == Decimal("12.0")
+
+
+def test_decimal_to_plain_str_never_uses_scientific_notation():
+    assert decimal_to_plain_str(Decimal("1.23E-7")) == "0.000000123"
+    assert decimal_to_plain_str(Decimal("-5.500E-8")) == "-0.000000055"
+    assert decimal_to_plain_str(Decimal("0E-34")) == "0"
+    assert decimal_to_plain_str(Decimal("1000000000.000000")) == "1000000000"
+
+
+def test_pair_differences_handles_490ms_constant_phase_offset():
+    # Dwa niezsynchronizowane sygnały 1 PPS przesunięte o 490 ms (0.49 s) muszą się poprawnie sparować
+    samples_a = [{"parsed_value": str(Decimal(i) * Decimal("1000000000") + Decimal("490000000.25"))} for i in range(1, 6)]
+    samples_b = [{"parsed_value": str(Decimal(i) * Decimal("1000000000"))} for i in range(1, 6)]
+
+    res = compute_pair_differences(samples_a, samples_b)
+    assert res["count"] == 5
+    assert res["unmatched_a"] == 0
+    assert res["unmatched_b"] == 0
+    assert res["mean_ns"] == "490000000.25"

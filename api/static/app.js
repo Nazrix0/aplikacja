@@ -79,16 +79,23 @@ function escapeHtml(str) {
 }
 
 /**
- * Formatuje dokładny string Decimal (bez przechodzenia przez JS 64-bit float!),
- * dzięki czemu nawet po wielu dniach pomiaru nie giną pikosekundy na ekranie.
+ * Formatuje dokładny string Decimal bez przechodzenia przez JS 64-bit float dla dużych liczb,
+ * oraz bezpiecznie obsługuje notację naukową (np. 1.23E-7) bez ucinania wykładnika.
  */
 function formatDecimalString(decStr, decimals = 6) {
     if (decStr === null || decStr === undefined) return "Brak danych";
     const s = String(decStr).trim();
     if (!s) return "Brak danych";
+    if (/[eE]/.test(s)) {
+        const num = Number(s);
+        if (!Number.isFinite(num)) return s;
+        if (num === 0) return "0";
+        return Math.abs(num) < 1e-4 ? num.toExponential(Math.min(decimals, 4)) : num.toFixed(decimals);
+    }
     const dot = s.indexOf(".");
     if (dot === -1) return s;
-    return s.slice(0, dot + 1 + decimals);
+    const trimmed = s.slice(0, dot + 1 + decimals).replace(/\.?0+$/, "");
+    return trimmed === "-0" || trimmed === "" ? "0" : trimmed;
 }
 
 async function apiFetch(url, options = {}) {
