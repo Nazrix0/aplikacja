@@ -9,6 +9,7 @@ import logging
 import os
 import sqlite3
 import threading
+import time
 from typing import Any, Dict, List, Optional, TextIO
 
 from core.parser import ParsedMeasurement
@@ -67,12 +68,27 @@ class MeasurementStorage:
                             stopped_at TEXT,
                             status TEXT NOT NULL,
                             sample_limit INTEGER DEFAULT 0,
+                            duration_limit_s REAL DEFAULT 0,
                             active_channels TEXT NOT NULL,
                             config_snapshot TEXT,
-                            sample_count INTEGER DEFAULT 0
+                            sample_count INTEGER DEFAULT 0,
+                            error_message TEXT,
+                            error_log TEXT DEFAULT '[]'
                         )
                         """
                     )
+                    # Automatyczna migracja starszych baz SQLite (dodaje brakujące kolumny bez utraty danych)
+                    existing_cols = {
+                        row["name"] for row in conn.execute("PRAGMA table_info(sessions)").fetchall()
+                    }
+                    migrations = [
+                        ("duration_limit_s", "REAL DEFAULT 0"),
+                        ("error_message", "TEXT"),
+                        ("error_log", "TEXT DEFAULT '[]'"),
+                    ]
+                    for col_name, col_def in migrations:
+                        if col_name not in existing_cols:
+                            conn.execute(f"ALTER TABLE sessions ADD COLUMN {col_name} {col_def}")
                     conn.execute(
                         """
                         CREATE TABLE IF NOT EXISTS measurements (
@@ -111,6 +127,7 @@ class MeasurementStorage:
         user_folder: str,
         active_channels: List[int],
         sample_limit: int = 0,
+        duration_limit_s: float = 0.0,
         name: Optional[str] = None,
         config_snapshot: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
@@ -128,8 +145,9 @@ class MeasurementStorage:
                         """
                         INSERT INTO sessions (
                             name, username, folder, started_at, status,
-                            sample_limit, active_channels, config_snapshot, sample_count
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
+                            sample_limit, duration_limit_s, active_channels,
+                            config_snapshot, sample_count, error_message, error_log
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, '[]')
                         """,
                         (
                             session_name,
@@ -138,6 +156,7 @@ class MeasurementStorage:
                             started_at,
                             "running",
                             int(sample_limit),
+                            float(duration_limit_s or 0.0),
                             json.dumps(active_channels),
                             json.dumps(config_snapshot or {}, ensure_ascii=False),
                         ),
@@ -196,24 +215,36 @@ class MeasurementStorage:
         ]
 
         with self._write_lock:
-            conn = self._connect()
-            try:
-                with conn:
-                    conn.executemany(
-                        """
-                        INSERT INTO measurements (
-                            session_id, timestamp, channel, event_cnt,
-                            ts_cnt, ts_fine, overflow_count, raw_data, parsed_value
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        rows,
-                    )
-                    conn.execute(
-                        "UPDATE sessions SET sample_count = sample_count + ? WHERE id = ?",
-                        (len(items), session_id),
-                    )
-            finally:
-                conn.close()
+            last_exc = None
+            for attempt in range(3):
+                conn = self._connect()
+                try:
+                    with conn:
+                        conn.executemany(
+                            """
+                            INSERT INTO measurements (
+                                session_id, timestamp, channel, event_cnt,
+                                ts_cnt, ts_fine, overflow_count, raw_data, parsed_value
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            rows,
+                        )
+                        conn.execute(
+                            "UPDATE sessions SET sample_count = sample_count + ? WHERE id = ?",
+                            (len(items), session_id),
+                        )
+                    last_exc = None
+                    break
+                except sqlite3.OperationalError as exc:
+                    last_exc = exc
+                    if "locked" in str(exc).lower() and attempt < 2:
+                        time.sleep(0.05 * (attempt + 1))
+                        continue
+                    raise
+                finally:
+                    conn.close()
+            if last_exc is not None:
+                raise last_exc
 
             handles_for_session = self._file_handles.get(session_id, {})
             for m in items:
@@ -234,17 +265,62 @@ class MeasurementStorage:
 
         return len(items)
 
-    def finish_session(self, session_id: int, status: str = "stopped") -> Optional[Dict[str, Any]]:
-        """Zamyka sesję pomiarową (ustawia status i czas zakończenia) oraz zamyka uchwyty TXT."""
+    def append_session_error(self, session_id: int, level: str, message: str) -> None:
+        """Dopisuje wpis błędu lub ostrzeżenia (np. retry/reconnect) do trwałego logu sesji w SQLite."""
+        entry = {
+            "timestamp": utc_now_iso(),
+            "level": level.upper(),
+            "message": str(message),
+        }
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    row = conn.execute("SELECT error_log FROM sessions WHERE id = ?", (session_id,)).fetchone()
+                    if not row:
+                        return
+                    try:
+                        log_list = json.loads(row["error_log"] or "[]")
+                    except Exception:
+                        log_list = []
+                    log_list.append(entry)
+                    # Zachowaj maksymalnie 200 ostatnich wpisów diagnostycznych na sesję
+                    log_list = log_list[-200:]
+                    if level.upper() == "ERROR":
+                        conn.execute(
+                            "UPDATE sessions SET error_message = ?, error_log = ? WHERE id = ?",
+                            (str(message), json.dumps(log_list, ensure_ascii=False), session_id),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE sessions SET error_log = ? WHERE id = ?",
+                            (json.dumps(log_list, ensure_ascii=False), session_id),
+                        )
+            finally:
+                conn.close()
+
+    def finish_session(
+        self,
+        session_id: int,
+        status: str = "stopped",
+        error_message: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Zamyka sesję pomiarową (ustawia status, czas zakończenia i ew. błąd) oraz zamyka uchwyty TXT."""
         stopped_at = utc_now_iso()
         with self._write_lock:
             conn = self._connect()
             try:
                 with conn:
-                    conn.execute(
-                        "UPDATE sessions SET stopped_at = ?, status = ? WHERE id = ?",
-                        (stopped_at, status, session_id),
-                    )
+                    if error_message is not None:
+                        conn.execute(
+                            "UPDATE sessions SET stopped_at = ?, status = ?, error_message = ? WHERE id = ?",
+                            (stopped_at, status, str(error_message), session_id),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE sessions SET stopped_at = ?, status = ? WHERE id = ?",
+                            (stopped_at, status, session_id),
+                        )
             finally:
                 conn.close()
 
@@ -259,6 +335,12 @@ class MeasurementStorage:
         return self.get_session(session_id)
 
     def _row_to_session(self, row: sqlite3.Row) -> Dict[str, Any]:
+        keys = row.keys()
+        raw_log = row["error_log"] if "error_log" in keys else "[]"
+        try:
+            error_log = json.loads(raw_log or "[]")
+        except Exception:
+            error_log = []
         return {
             "id": row["id"],
             "name": row["name"],
@@ -269,9 +351,13 @@ class MeasurementStorage:
             "stopped_at": row["stopped_at"],
             "status": row["status"],
             "sample_limit": row["sample_limit"],
+            "duration_limit_s": float(row["duration_limit_s"] or 0.0) if "duration_limit_s" in keys else 0.0,
             "active_channels": json.loads(row["active_channels"] or "[]"),
             "config_snapshot": json.loads(row["config_snapshot"] or "{}"),
             "sample_count": row["sample_count"],
+            "error_message": row["error_message"] if "error_message" in keys else None,
+            "error_log": error_log,
+            "error_count": len(error_log),
         }
 
     def get_session(self, session_id: int) -> Optional[Dict[str, Any]]:

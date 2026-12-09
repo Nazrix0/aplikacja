@@ -7,6 +7,7 @@ const viewState = {
     status: null,
     uiBusy: false,
     autoUpdateTimer: null,
+    dismissedErrorText: null,
     archiveSessions: [],
     selectedArchiveId: null,
     main: {
@@ -20,6 +21,48 @@ const viewState = {
         nextPairId: 2,
     },
 };
+
+function formatDurationSeconds(sec) {
+    if (sec === null || sec === undefined || sec <= 0) return "00:00:00";
+    const total = Math.max(0, Math.round(Number(sec)));
+    const days = Math.floor(total / 86400);
+    const hours = Math.floor((total % 86400) / 3600);
+    const mins = Math.floor((total % 3600) / 60);
+    const secs = total % 60;
+    const pad = (n) => String(n).padStart(2, "0");
+    return days > 0 ? `${days}d ${pad(hours)}:${pad(mins)}:${pad(secs)}` : `${pad(hours)}:${pad(mins)}:${pad(secs)}`;
+}
+
+function onDurationPresetChange() {
+    const val = document.getElementById("meas-duration-preset").value;
+    document.getElementById("meas-duration-custom-wrap").style.display = val === "custom" ? "inline-flex" : "none";
+}
+
+function getSelectedDurationArg() {
+    const preset = document.getElementById("meas-duration-preset").value;
+    if (preset === "0") return 0;
+    if (preset !== "custom") return preset;
+    const num = Number(document.getElementById("meas-duration-custom-val").value || 0);
+    const unit = document.getElementById("meas-duration-custom-unit").value || "h";
+    if (num <= 0) return 0;
+    return `${num}${unit}`;
+}
+
+function dismissErrorBanner() {
+    if (viewState.status && viewState.status.last_error) {
+        viewState.dismissedErrorText = viewState.status.last_error;
+    }
+    document.getElementById("error-banner").classList.remove("visible");
+}
+
+async function inspectLastErrorSession() {
+    const sid = viewState.status && viewState.status.last_error_session_id;
+    switchView("archive");
+    if (sid) {
+        await loadArchiveSessions();
+        await openArchiveSession(sid);
+    }
+}
 
 function showToast(msg, type = "info") {
     const el = document.getElementById("toast");
@@ -152,12 +195,27 @@ async function refreshStatus() {
 
         const banner = document.getElementById("active-banner");
         if (st.is_measuring) {
-            const limitText = st.sample_limit > 0 ? ` / ${st.sample_limit}` : " (bez limitu)";
+            const limitText = st.sample_limit > 0 ? ` / ${st.sample_limit}` : "";
+            const timeText = st.duration_limit_s > 0
+                ? ` • Czas: ${formatDurationSeconds(st.elapsed_s)} (pozostało: ${formatDurationSeconds(st.remaining_s)})`
+                : ` • Czas: ${formatDurationSeconds(st.elapsed_s)}`;
+            const warnText = st.error_count > 0 ? ` • Ostrzeżenia/retry: ${st.error_count}` : "";
             document.getElementById("banner-text").textContent =
-                `Trwa pomiar (Sesja #${st.current_session_id}) uruchomiony przez: ${st.started_by} — zebrano próbek: ${st.sample_count}${limitText}`;
+                `Trwa pomiar (Sesja #${st.current_session_id}) uruchomiony przez: ${st.started_by} — próbki: ${st.sample_count}${limitText}${timeText}${warnText}`;
             banner.classList.add("visible");
         } else {
             banner.classList.remove("visible");
+        }
+
+        // Globalny baner błędu (widoczny gdy wystąpił błąd pomiaru lub portu)
+        const errBanner = document.getElementById("error-banner");
+        if (st.last_error && st.last_error !== viewState.dismissedErrorText) {
+            const sidLabel = st.last_error_session_id ? ` (Sesja #${st.last_error_session_id})` : "";
+            document.getElementById("error-banner-text").textContent = `Błąd pomiaru/sprzętu${sidLabel}: ${st.last_error}`;
+            document.getElementById("error-banner-inspect").style.display = st.last_error_session_id ? "inline-flex" : "none";
+            errBanner.classList.add("visible");
+        } else {
+            errBanner.classList.remove("visible");
         }
 
         if (firstLoad) {
@@ -351,11 +409,19 @@ async function setMeasModeTI() {
 async function startMeasurement() {
     const limit = Number(document.getElementById("meas-limit").value || 0);
     const name = document.getElementById("meas-name").value.trim();
+    const duration = getSelectedDurationArg();
+    viewState.dismissedErrorText = null;
     const res = await runAction(() =>
-        apiFetch("/api/device/measurement/start", { method: "POST", body: JSON.stringify({ limit, name }) })
+        apiFetch("/api/device/measurement/start", {
+            method: "POST",
+            body: JSON.stringify({ limit, name, duration }),
+        })
     );
     if (res && res.session) {
-        showToast(`Rozpoczęto sesję #${res.session.id} (folder: ${res.session.folder}/).`, "success");
+        const durInfo = res.session.duration_limit_s > 0
+            ? `, czas: ${formatDurationSeconds(res.session.duration_limit_s)}`
+            : "";
+        showToast(`Rozpoczęto sesję #${res.session.id} (folder: ${res.session.folder}/${durInfo}).`, "success");
         await plotView("main", true);
     }
 }
@@ -576,12 +642,14 @@ async function plotView(ctx, resetZoom = false) {
                     })),
                 });
                 if (data.count > 0) {
+                    const skipped = (data.unmatched_a || 0) + (data.unmatched_b || 0);
+                    const skipNote = skipped > 0 ? ` | <span style="color:#fde68a">Niesparowane: ${skipped}</span>` : "";
                     const chip = document.createElement("div");
                     chip.className = "stat-chip";
                     chip.innerHTML = `<span style="color:${color};font-weight:700;">CH${p.a}−CH${p.b}</span>: `
                         + `N=<strong>${data.count}</strong> | `
                         + `Średnia=<strong>${formatDecimalString(data.mean_ns, 4)} ns</strong> | `
-                        + `Std=<strong>${Number(data.std_ns).toFixed(4)} ns</strong>`;
+                        + `Std=<strong>${Number(data.std_ns).toFixed(4)} ns</strong>${skipNote}`;
                     statsBar.appendChild(chip);
                 }
             }
@@ -649,6 +717,10 @@ async function plotView(ctx, resetZoom = false) {
         const params = _buildStabilityQuery(ctx);
         const data = await apiFetch(`/api/data/stability?${params.toString()}`);
         const srcLabel = data.mode === "pair" ? `CH${data.input1} − CH${data.input2}` : `CH${data.input1}`;
+        const skippedStab = data.pairing ? ((data.pairing.unmatched_a || 0) + (data.pairing.unmatched_b || 0)) : 0;
+        const skippedChip = skippedStab > 0
+            ? `<div class="stat-chip" style="border-color:var(--warning);color:#fde68a;">Pominięto niesparowanych impulsów: <strong>${skippedStab}</strong></div>`
+            : "";
 
         if (mode === "tie") {
             const tie = data.tie;
@@ -659,6 +731,7 @@ async function plotView(ctx, resetZoom = false) {
                     <div class="stat-chip">Peak-to-Peak: <strong>${formatDecimalString(tie.peak_to_peak_ns, 4)} ns</strong></div>
                     <div class="stat-chip">RMS: <strong>${formatDecimalString(tie.rms_ns, 4)} ns</strong></div>
                     ${tie.slope_ns_per_s ? `<div class="stat-chip">Usunięty dryft: <strong>${formatDecimalString(tie.slope_ns_per_s, 6)} ns/s</strong></div>` : ""}
+                    ${skippedChip}
                 `;
             }
             chart.setData(
@@ -721,6 +794,7 @@ async function plotView(ctx, resetZoom = false) {
                     <div class="stat-chip">Źródło: <strong>${srcLabel}</strong></div>
                     <div class="stat-chip">Próbek: <strong>${data.sample_count}</strong> (τ₀=${data.tau0_s} s)</div>
                     <div class="stat-chip">MTIE max (τ=${maxMtie.tau_s}s): <strong>${formatDecimalString(maxMtie.mtie_ns, 4)} ns</strong></div>
+                    ${skippedChip}
                 `;
             }
             chart.setData(series, {
@@ -770,6 +844,7 @@ async function plotView(ctx, resetZoom = false) {
                     <div class="stat-chip">Próbek: <strong>${data.sample_count}</strong> (τ₀=${data.tau0_s} s)</div>
                     <div class="stat-chip">Punktów τ: <strong>${tdevPts.length}</strong></div>
                     <div class="stat-chip">Min TDEV (τ=${minTdev.tau_s}s): <strong>${formatDecimalString(minTdev.tdev_ns, 4)} ns</strong></div>
+                    ${skippedChip}
                 `;
             }
             chart.setData(series, {
@@ -873,16 +948,21 @@ function renderArchiveTable() {
         const tr = document.createElement("tr");
         if (s.id === viewState.selectedArchiveId) tr.className = "selected-row";
         const started = s.started_at ? new Date(s.started_at).toLocaleString() : "-";
+        const hasErr = s.status === "error" || !!s.error_message;
+        const errTitle = s.error_message ? ` title="${escapeHtml(s.error_message)}"` : "";
+        const errHint = hasErr
+            ? ` <span style="color:#fca5a5;font-size:0.75rem;">(zobacz błąd)</span>`
+            : (s.error_count > 0 ? ` <span style="color:#fde68a;font-size:0.75rem;">(${s.error_count} ostrz.)</span>` : "");
         tr.innerHTML = `
             <td>#${s.id}</td>
-            <td><strong>${escapeHtml(s.name)}</strong></td>
+            <td><strong>${escapeHtml(s.name)}</strong>${errHint}</td>
             <td>${escapeHtml(s.username)} <span style="color:var(--muted);font-size:0.76rem">(${escapeHtml(s.folder)}/)</span></td>
             <td>[${(s.active_channels || []).join(", ")}]</td>
             <td>${s.sample_count}</td>
-            <td><span class="pill ${s.status === "running" ? "warn" : (s.status === "error" ? "err" : "ok")}">${s.status}</span></td>
+            <td><span class="pill ${s.status === "running" ? "warn" : (s.status === "error" ? "err" : "ok")}"${errTitle}>${s.status}</span></td>
             <td>${started}</td>
             <td>
-                <button class="sm primary" onclick="openArchiveSession(${s.id})">Podgląd</button>
+                <button class="sm primary" onclick="openArchiveSession(${s.id})">${hasErr ? "Podgląd / Błąd" : "Podgląd"}</button>
                 <a class="btn sm" href="/api/sessions/${s.id}/export">CSV</a>
                 ${s.status !== "running" ? `<button class="sm danger" onclick="deleteSession(${s.id})">Usuń</button>` : ""}
             </td>
@@ -915,14 +995,41 @@ async function openArchiveSession(sessionId) {
         // Metadane sesji
         const started = s.started_at ? new Date(s.started_at).toLocaleString() : "-";
         const stopped = s.stopped_at ? new Date(s.stopped_at).toLocaleString() : "w trakcie";
+        const durChip = s.duration_limit_s > 0
+            ? `<div class="stat-chip">Limit czasu: <strong>${formatDurationSeconds(s.duration_limit_s)}</strong></div>`
+            : "";
         document.getElementById("archive-meta-bar").innerHTML = `
             <div class="stat-chip">Użytkownik: <strong>${escapeHtml(s.username)}</strong> (folder: ${escapeHtml(s.folder)}/)</div>
             <div class="stat-chip">Status: <strong>${s.status}</strong></div>
             <div class="stat-chip">Próbki: <strong>${s.sample_count}</strong></div>
+            ${durChip}
             <div class="stat-chip">Kanały: <strong>[${(s.active_channels || []).join(", ")}]</strong></div>
             <div class="stat-chip">Start: <strong>${started}</strong></div>
             <div class="stat-chip">Stop: <strong>${stopped}</strong></div>
         `;
+
+        // Podgląd błędów / ostrzeżeń / ponowień komunikacji sesji
+        const errBox = document.getElementById("archive-error-box");
+        const errLog = s.error_log || [];
+        if (s.error_message || errLog.length > 0) {
+            const isFatal = s.status === "error" || !!s.error_message;
+            const logHtml = errLog.length > 0
+                ? `<ul class="error-log-list">${errLog.map((e) => {
+                    const t = e.timestamp ? new Date(e.timestamp).toLocaleString() : "";
+                    return `<li><span style="color:var(--muted)">[${escapeHtml(t)}]</span> <span class="lvl-${escapeHtml(e.level)}">[${escapeHtml(e.level)}]</span> ${escapeHtml(e.message)}</li>`;
+                }).join("")}</ul>`
+                : "";
+            errBox.className = "session-error-panel" + (isFatal ? "" : " warn-only");
+            errBox.innerHTML = `
+                <div class="session-error-title">${isFatal ? "Szczegóły błędu nieudanego pomiaru" : "Dziennik ostrzeżeń i ponowień komunikacji"}</div>
+                ${s.error_message ? `<div style="font-size:0.86rem;color:#fecaca;margin-bottom:6px;"><strong>Przyczyna:</strong> ${escapeHtml(s.error_message)}</div>` : ""}
+                ${logHtml}
+            `;
+            errBox.style.display = "block";
+        } else {
+            errBox.style.display = "none";
+            errBox.innerHTML = "";
+        }
 
         // Oryginalne pliki TXT z folderu użytkownika
         const txtWrap = document.getElementById("archive-txt-files");

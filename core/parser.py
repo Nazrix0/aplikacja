@@ -122,20 +122,109 @@ def _to_decimal(val: Any) -> Decimal:
     return Decimal(str(val))
 
 
+def _estimate_median_step_ns(values: Sequence[Decimal]) -> Optional[Decimal]:
+    if len(values) < 2:
+        return None
+    diffs = sorted(values[i] - values[i - 1] for i in range(1, min(len(values), 200)) if values[i] > values[i - 1])
+    if not diffs:
+        return None
+    return diffs[len(diffs) // 2]
+
+
+def pair_samples_by_time(
+    samples_a: Sequence[Dict[str, Any]],
+    samples_b: Sequence[Dict[str, Any]],
+    max_diff_ns: Optional[Decimal] = None,
+) -> tuple[List[tuple[Dict[str, Any], Dict[str, Any], Decimal]], Dict[str, Any]]:
+    """
+    Paruje impulsy dwóch kanałów po najbliższym znaczniku czasu (w precyzji Decimal),
+    odpornie na zgubiony impuls lub przesunięcie o 1 okres na starcie pomiaru.
+    """
+    n_a = len(samples_a)
+    n_b = len(samples_b)
+    if n_a == 0 or n_b == 0:
+        return [], {
+            "matched": 0,
+            "unmatched_a": n_a,
+            "unmatched_b": n_b,
+            "tolerance_ns": str(max_diff_ns) if max_diff_ns is not None else None,
+        }
+
+    with localcontext() as ctx:
+        ctx.prec = DECIMAL_PREC
+        vals_a = [_to_decimal(s["parsed_value"]) for s in samples_a]
+        vals_b = [_to_decimal(s["parsed_value"]) for s in samples_b]
+
+        if max_diff_ns is not None:
+            tolerance = _to_decimal(max_diff_ns)
+        else:
+            step = _estimate_median_step_ns(vals_a) or _estimate_median_step_ns(vals_b)
+            tolerance = (step * Decimal("0.45")) if step is not None else Decimal("500000000")
+
+        # Pojedyncza para próbek: sparuj bezpośrednio, jeśli mieści się w tolerancji
+        paired: List[tuple[Dict[str, Any], Dict[str, Any], Decimal]] = []
+        i = 0
+        j = 0
+        unmatched_a = 0
+        unmatched_b = 0
+
+        while i < n_a and j < n_b:
+            va = vals_a[i]
+            vb = vals_b[j]
+            diff = va - vb
+            abs_diff = abs(diff)
+
+            if abs_diff <= tolerance:
+                # Sprawdź czy następna próbka z którejś strony nie pasuje znacznie lepiej
+                if i + 1 < n_a and abs(vals_a[i + 1] - vb) < abs_diff:
+                    unmatched_a += 1
+                    i += 1
+                    continue
+                if j + 1 < n_b and abs(va - vals_b[j + 1]) < abs_diff:
+                    unmatched_b += 1
+                    j += 1
+                    continue
+
+                paired.append((samples_a[i], samples_b[j], diff))
+                i += 1
+                j += 1
+            elif va < vb:
+                unmatched_a += 1
+                i += 1
+            else:
+                unmatched_b += 1
+                j += 1
+
+        unmatched_a += n_a - i
+        unmatched_b += n_b - j
+
+        return paired, {
+            "matched": len(paired),
+            "unmatched_a": unmatched_a,
+            "unmatched_b": unmatched_b,
+            "tolerance_ns": str(tolerance),
+        }
+
+
 def compute_pair_differences(
     samples_a: Sequence[Dict[str, Any]],
     samples_b: Sequence[Dict[str, Any]],
     subtract_mean: bool = False,
+    max_diff_ns: Optional[Decimal] = None,
 ) -> Dict[str, Any]:
     """
     Oblicza różnice (A - B) w nanosekundach dla dwóch kanałów w pełnej precyzji Decimal (35 cyfr),
-    włącznie ze średnią, min/max oraz odchyleniem standardowym (`Decimal.sqrt()`).
+    parując impulsy po czasie (odpornie na zgubione impulsy i przesunięcie startu).
     """
-    pair_count = min(len(samples_a), len(samples_b))
+    paired, pair_stats = pair_samples_by_time(samples_a, samples_b, max_diff_ns=max_diff_ns)
+    pair_count = len(paired)
     if pair_count == 0:
         return {
             "points": [],
             "count": 0,
+            "unmatched_a": pair_stats["unmatched_a"],
+            "unmatched_b": pair_stats["unmatched_b"],
+            "tolerance_ns": pair_stats["tolerance_ns"],
             "mean_ns": None,
             "mean_float": None,
             "std_ns": None,
@@ -150,19 +239,14 @@ def compute_pair_differences(
         raw_diffs: List[Decimal] = []
         entries: List[Dict[str, Any]] = []
 
-        for idx in range(pair_count):
-            sa = samples_a[idx]
-            sb = samples_b[idx]
-            va = _to_decimal(sa["parsed_value"])
-            vb = _to_decimal(sb["parsed_value"])
-            diff = va - vb
+        for idx, (sa, sb, diff) in enumerate(paired):
             raw_diffs.append(diff)
             entries.append(
                 {
                     "index": idx + 1,
                     "timestamp": sa.get("timestamp") or sb.get("timestamp"),
-                    "value_a_ns": str(va),
-                    "value_b_ns": str(vb),
+                    "value_a_ns": str(sa["parsed_value"]),
+                    "value_b_ns": str(sb["parsed_value"]),
                     "diff_ns": diff,
                 }
             )
@@ -195,6 +279,9 @@ def compute_pair_differences(
         return {
             "points": points,
             "count": pair_count,
+            "unmatched_a": pair_stats["unmatched_a"],
+            "unmatched_b": pair_stats["unmatched_b"],
+            "tolerance_ns": pair_stats["tolerance_ns"],
             "mean_ns": str(mean_dec),
             "mean_float": float(mean_dec),
             "std_ns": round(float(std_dec), 6),

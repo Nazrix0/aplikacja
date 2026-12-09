@@ -15,7 +15,7 @@ import io
 import math
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from core.parser import DECIMAL_PREC
+from core.parser import DECIMAL_PREC, pair_samples_by_time
 
 
 def _to_decimal(val: Any) -> Decimal:
@@ -56,25 +56,23 @@ def extract_phase_series_ns(
     samples_a: Sequence[Dict[str, Any]],
     samples_b: Optional[Sequence[Dict[str, Any]]] = None,
     tau0_s: float = 1.0,
-) -> Tuple[List[Decimal], List[Optional[str]]]:
+) -> Tuple[List[Decimal], List[Optional[str]], Dict[str, Any]]:
     """
     Buduje serię błędu czasowego x_i [ns] w pełnej precyzji Decimal (35 cyfr):
-    - tryb pary (`samples_b` podane): x_i = A_i - B_i
+    - tryb pary (`samples_b` podane): paruje impulsy po czasie (odporne na zgubiony impuls / przesunięcie startu)
     - tryb pojedynczego kanału (`samples_b` is None): x_i = A_i - (A_0 + i * tau0_ns)
     """
     with localcontext() as ctx:
         ctx.prec = DECIMAL_PREC
         if samples_b is not None:
-            n = min(len(samples_a), len(samples_b))
-            phase = [
-                _to_decimal(samples_a[i]["parsed_value"]) - _to_decimal(samples_b[i]["parsed_value"])
-                for i in range(n)
-            ]
-            timestamps = [samples_a[i].get("timestamp") or samples_b[i].get("timestamp") for i in range(n)]
-            return phase, timestamps
+            max_diff_ns = Decimal(str(tau0_s)) * Decimal("1000000000") * Decimal("0.45")
+            paired, pair_stats = pair_samples_by_time(samples_a, samples_b, max_diff_ns=max_diff_ns)
+            phase = [diff for _, _, diff in paired]
+            timestamps = [sa.get("timestamp") or sb.get("timestamp") for sa, sb, _ in paired]
+            return phase, timestamps, pair_stats
 
         if not samples_a:
-            return [], []
+            return [], [], {"matched": 0, "unmatched_a": 0, "unmatched_b": 0, "tolerance_ns": None}
 
         period_ns = Decimal(str(tau0_s)) * Decimal("1000000000")
         base = _to_decimal(samples_a[0]["parsed_value"])
@@ -83,7 +81,7 @@ def extract_phase_series_ns(
             for i in range(len(samples_a))
         ]
         timestamps = [s.get("timestamp") for s in samples_a]
-        return phase, timestamps
+        return phase, timestamps, {"matched": len(samples_a), "unmatched_a": 0, "unmatched_b": 0, "tolerance_ns": None}
 
 
 def _remove_linear_drift(values: Sequence[Decimal]) -> Tuple[List[Decimal], Decimal]:
@@ -418,11 +416,9 @@ def compute_stability_bundle(
 ) -> Dict[str, Any]:
     """Zwraca kompletny pakiet analizy metrologicznej: TIE, MTIE, TDEV oraz opcjonalne maski ITU-T."""
     resolved_tau0 = float(tau0) if (tau0 is not None and tau0 > 0) else estimate_tau0_seconds(samples_a)
-    phase_ns, timestamps = extract_phase_series_ns(samples_a, samples_b, tau0_s=resolved_tau0)
+    phase_ns, timestamps, pairing = extract_phase_series_ns(samples_a, samples_b, tau0_s=resolved_tau0)
 
     tie = compute_tie(phase_ns, timestamps, tau0_s=resolved_tau0, remove_drift=remove_drift)
-    # Jeśli zaznaczono usunięcie dryftu, MTIE/TDEV również liczymy na usuniętym dryfcie?
-    # W metrologii standardowo MTIE/TDEV liczy się na pełnym błędzie fazowym x(t) (albo residual jeśli user zaznaczył).
     analysis_phase = phase_ns
     if remove_drift and len(phase_ns) >= 2:
         analysis_phase, _ = _remove_linear_drift(phase_ns)
@@ -437,6 +433,7 @@ def compute_stability_bundle(
         "unit": "ns",
         "tau0_s": resolved_tau0,
         "sample_count": len(phase_ns),
+        "pairing": pairing,
         "remove_drift": remove_drift,
         "grid": grid,
         "tie": tie,

@@ -137,6 +137,27 @@ def test_tau0_auto_estimation_and_itu_masks():
         assert m_tdev is not None and len(m_tdev["points"]) == 4
 
 
+def test_stability_bundle_handles_dropped_pulse_without_1s_spike():
+    # 10 sekund 1 PPS, ale CH1 gubi 5. impuls -> MTIE musi pozostać rzędu pojedynczych ns, nie 1e9 ns!
+    samples_a = [
+        {"parsed_value": str(Decimal(i) * Decimal("1000000000") + Decimal("12.0") + Decimal("0.2") * Decimal(i % 3))}
+        for i in range(1, 11)
+        if i != 5
+    ]
+    samples_b = [
+        {"parsed_value": str(Decimal(i) * Decimal("1000000000"))}
+        for i in range(1, 11)
+    ]
+
+    bundle = compute_stability_bundle(samples_a, samples_b, tau0=1.0)
+    assert bundle["sample_count"] == 9
+    assert bundle["pairing"]["unmatched_b"] == 1
+    assert bundle["pairing"]["unmatched_a"] == 0
+    assert max(p["value_ns"] for p in bundle["mtie"]) < 1.0
+    assert len(bundle["tdev"]) >= 2
+    assert max(p["value_ns"] for p in bundle["tdev"]) < 1.0
+
+
 def _basic_header(user: str, password: str) -> dict:
     raw = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
     return {"Authorization": f"Basic {raw}"}

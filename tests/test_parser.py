@@ -89,3 +89,29 @@ def test_compute_detrended_removes_1pps_ramp():
     ]
     det = compute_detrended(samples, period_ns=1_000_000_000)
     assert [d["detrended_float"] for d in det] == [0.0, 1.5, -1.0]
+
+
+def test_pair_differences_survives_missing_pulse_and_startup_offset():
+    # CH1 złapał dodatkowy impuls na starcie (0s) ORAZ zgubił impuls w 3. sekundzie!
+    samples_a = [
+        {"parsed_value": "10.0"},             # sierota na starcie (0s)
+        {"parsed_value": "1000000010.0"},     # 1s -> diff 10 ns
+        {"parsed_value": "2000000011.0"},     # 2s -> diff 11 ns
+        # brak 3s!
+        {"parsed_value": "4000000013.0"},     # 4s -> diff 13 ns
+        {"parsed_value": "5000000014.0"},     # 5s -> diff 14 ns
+    ]
+    samples_b = [
+        {"parsed_value": "1000000000.0"},     # 1s
+        {"parsed_value": "2000000000.0"},     # 2s
+        {"parsed_value": "3000000000.0"},     # 3s (niesparowany — brak na CH1)
+        {"parsed_value": "4000000000.0"},     # 4s
+        {"parsed_value": "5000000000.0"},     # 5s
+    ]
+
+    res = compute_pair_differences(samples_a, samples_b)
+    assert res["count"] == 4
+    assert res["unmatched_a"] == 1
+    assert res["unmatched_b"] == 1
+    assert [p["plot_value_ns"] for p in res["points"]] == [10.0, 11.0, 13.0, 14.0]
+    assert Decimal(res["mean_ns"]) == Decimal("12.0")

@@ -117,8 +117,11 @@ class TDCClient:
     def set_ip(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         return self._request("POST", "/api/device/ip", payload)
 
-    def start(self, limit: int = 0, name: Optional[str] = None) -> Dict[str, Any]:
-        return self._request("POST", "/api/device/measurement/start", {"limit": limit, "name": name})
+    def start(self, limit: int = 0, name: Optional[str] = None, duration: Any = 0) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"limit": limit, "name": name}
+        if duration:
+            payload["duration"] = duration
+        return self._request("POST", "/api/device/measurement/start", payload)
 
     def stop(self) -> Dict[str, Any]:
         return self._request("POST", "/api/device/measurement/stop")
@@ -129,9 +132,24 @@ class TDCClient:
     def sessions(self, limit: int = 20) -> Dict[str, Any]:
         return self._request("GET", f"/api/sessions?limit={limit}")
 
+    def session_detail(self, session_id: int) -> Dict[str, Any]:
+        return self._request("GET", f"/api/sessions/{session_id}")
+
     def export_csv(self, session_id: int, channel: Optional[int] = None) -> str:
         qs = f"?channel={channel}" if channel is not None else ""
         return self._request("GET", f"/api/sessions/{session_id}/export{qs}", expect_json=False)
+
+
+def _fmt_seconds(sec: Optional[float]) -> str:
+    if sec is None or sec <= 0:
+        return "0s"
+    total = int(round(sec))
+    days, rem = divmod(total, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins, secs = divmod(rem, 60)
+    if days > 0:
+        return f"{days}d {hours:02d}:{mins:02d}:{secs:02d}"
+    return f"{hours:02d}:{mins:02d}:{secs:02d}"
 
 
 def print_status(st: Dict[str, Any]) -> None:
@@ -139,7 +157,12 @@ def print_status(st: Dict[str, Any]) -> None:
     print(f"Połączenie     : {'POŁĄCZONY' if st['connected'] else 'ROZŁĄCZONY'} (tryb: {st['device_mode']}, port: {st['port']} @ {st['baudrate']})")
     if st["is_measuring"]:
         lim = st["sample_limit"] if st["sample_limit"] > 0 else "brak"
-        print(f"Pomiar         : AKTYWNY (sesja #{st['current_session_id']}, uruchomił: {st['started_by']}, próbek: {st['sample_count']} / {lim})")
+        dur = f", pozostało: {_fmt_seconds(st.get('remaining_s'))}" if st.get("duration_limit_s", 0) > 0 else ""
+        errs = f", ostrzeżenia/retry: {st['error_count']}" if st.get("error_count") else ""
+        print(
+            f"Pomiar         : AKTYWNY (sesja #{st['current_session_id']}, uruchomił: {st['started_by']}, "
+            f"próbek: {st['sample_count']} / {lim}, czas: {_fmt_seconds(st.get('elapsed_s'))}{dur}{errs})"
+        )
     else:
         print("Pomiar         : ZATRZYMANY (IDLE)")
     print(f"Aktywne kanały : {st['active_channels']} (dostępne: {st['available_channels']})")
@@ -152,9 +175,10 @@ def print_status(st: Dict[str, Any]) -> None:
     if st.get("last_values"):
         print("Ostatnie odczyty [ns]:")
         for ch, val in st["last_values"].items():
-            print(f"  CH{ch}: {val['value_ns']:.6f} ns (event #{val['event_cnt']})")
+            print(f"  CH{ch}: {val['parsed_value']} ns (event #{val['event_cnt']})")
     if st.get("last_error"):
-        print(f"Ostatni błąd   : {st['last_error']}")
+        sid_info = f" (sesja #{st['last_error_session_id']})" if st.get("last_error_session_id") else ""
+        print(f"Ostatni błąd   : {st['last_error']}{sid_info}")
 
 
 def watch_measurement(client: TDCClient) -> None:
@@ -164,12 +188,17 @@ def watch_measurement(client: TDCClient) -> None:
             st = client.status()
             if not st["is_measuring"]:
                 print("\n[Info] Pomiar zakończony.")
+                if st.get("last_error"):
+                    print(f"[Błąd] {st['last_error']}")
                 break
             lim = f"/{st['sample_limit']}" if st["sample_limit"] > 0 else ""
+            rem = f" | Pozostało: {_fmt_seconds(st.get('remaining_s'))}" if st.get("duration_limit_s", 0) > 0 else ""
             last_str = " | ".join(
                 f"CH{ch}={v['value_ns']:.3f}ns" for ch, v in st.get("last_values", {}).items()
             )
-            sys.stdout.write(f"\r[Sesja #{st['current_session_id']} | {st['started_by']}] Próbki: {st['sample_count']}{lim}  {last_str}      ")
+            sys.stdout.write(
+                f"\r[Sesja #{st['current_session_id']} | {st['started_by']}] Próbki: {st['sample_count']}{lim}{rem}  {last_str}      "
+            )
             sys.stdout.flush()
             time.sleep(0.5)
     except KeyboardInterrupt:
@@ -208,7 +237,8 @@ def interactive_menu(client: TDCClient) -> None:
             elif choice == "1":
                 name = input("Nazwa sesji (ENTER = domyślna): ").strip() or None
                 lim_raw = input("Limit próbek (0 = bez limitu): ").strip() or "0"
-                res = client.start(limit=int(lim_raw), name=name)
+                dur_raw = input("Czas trwania (np. 10m, 1h, 1d, ENTER = bez limitu): ").strip() or "0"
+                res = client.start(limit=int(lim_raw), name=name, duration=dur_raw)
                 print(f"[OK] Rozpoczęto sesję #{res['session']['id']} w folderze {res['session']['folder']}/")
                 watch = input("Śledzić pomiar na żywo? [T/n]: ").strip().lower()
                 if watch in ("", "t", "y", "tak"):
@@ -285,6 +315,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_start = sub.add_parser("start", help="Rozpocznij pomiar")
     p_start.add_argument("--limit", type=int, default=0, help="Limit próbek (0 = bez limitu)")
+    p_start.add_argument("--duration", default=None, help="Czas trwania pomiaru, np. 10m, 1h, 6h, 1d")
     p_start.add_argument("--name", default=None, help="Nazwa sesji")
     p_start.add_argument("--watch", action="store_true", help="Śledź pomiar na żywo (Ctrl+C zatrzymuje)")
 
@@ -367,7 +398,7 @@ def run_cli(argv=None, client: Optional[TDCClient] = None) -> int:
         elif cmd == "configure-all":
             print(json.dumps(cli_client.configure_all(), indent=2, ensure_ascii=False))
         elif cmd == "start":
-            res = cli_client.start(limit=args.limit, name=args.name)
+            res = cli_client.start(limit=args.limit, name=args.name, duration=args.duration)
             print(f"Sesja #{res['session']['id']} uruchomiona (folder: {res['session']['folder']}/)")
             if args.watch:
                 watch_measurement(cli_client)
@@ -420,7 +451,11 @@ def run_cli(argv=None, client: Optional[TDCClient] = None) -> int:
             print("Zaktualizowano konfigurację.")
         elif cmd == "sessions":
             for s in cli_client.sessions(limit=args.limit).get("sessions", []):
-                print(f"#{s['id']} | {s['name']} | {s['username']} ({s['folder']}/) | ch={s['active_channels']} | n={s['sample_count']} | {s['status']}")
+                err_tag = f" | BŁĄD: {s['error_message']}" if s.get("error_message") else ""
+                print(
+                    f"#{s['id']} | {s['name']} | {s['username']} ({s['folder']}/) | "
+                    f"ch={s['active_channels']} | n={s['sample_count']} | {s['status']}{err_tag}"
+                )
         elif cmd == "export":
             csv_data = cli_client.export_csv(args.session_id, channel=args.channel)
             if args.output:

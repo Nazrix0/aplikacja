@@ -40,6 +40,15 @@
             <button class="danger sm" onclick="stopMeasurement()">■ Zatrzymaj pomiar</button>
         </div>
 
+        <!-- Globalny baner błędu pomiaru (pokazuje powód nieudanego pomiaru) -->
+        <div class="banner error-banner" id="error-banner">
+            <span id="error-banner-text"></span>
+            <span style="display:flex;gap:8px;align-items:center;">
+                <button id="error-banner-inspect" class="sm" style="display:none;" onclick="inspectLastErrorSession()">Pokaż szczegóły w Archiwum</button>
+                <button class="sm" onclick="dismissErrorBanner()">Ukryj</button>
+            </span>
+        </div>
+
         <!-- ============================================================= -->
         <!-- ZAKŁADKA 1: EKRAN GŁÓWNY (BIEŻĄCY POMIAR + WYKRESY)            -->
         <!-- ============================================================= -->
@@ -51,9 +60,31 @@
                 </h2>
                 <div class="row">
                     <label for="meas-name">Nazwa sesji:</label>
-                    <input type="text" id="meas-name" class="lock-on-measure" placeholder="np. pomiar_1pps" style="width:180px;">
+                    <input type="text" id="meas-name" class="lock-on-measure" placeholder="np. pomiar_1pps" style="width:170px;">
+
+                    <label for="meas-duration-preset">Czas trwania:</label>
+                    <select id="meas-duration-preset" class="lock-on-measure" onchange="onDurationPresetChange()">
+                        <option value="0" selected>Bez limitu czasu</option>
+                        <option value="10m">10 minut</option>
+                        <option value="30m">30 minut</option>
+                        <option value="1h">1 godzina (1h)</option>
+                        <option value="6h">6 godzin (6h)</option>
+                        <option value="1d">1 dzień (24h)</option>
+                        <option value="custom">Własny czas...</option>
+                    </select>
+                    <span id="meas-duration-custom-wrap" style="display:none;align-items:center;gap:6px;">
+                        <input type="number" id="meas-duration-custom-val" class="lock-on-measure" value="1" min="1" step="any" style="width:75px;">
+                        <select id="meas-duration-custom-unit" class="lock-on-measure">
+                            <option value="s">sek.</option>
+                            <option value="m">min.</option>
+                            <option value="h" selected>godz.</option>
+                            <option value="d">dni</option>
+                        </select>
+                    </span>
+
                     <label for="meas-limit">Limit próbek (0 = ∞):</label>
-                    <input type="number" id="meas-limit" class="lock-on-measure" value="0" min="0" style="width:95px;">
+                    <input type="number" id="meas-limit" class="lock-on-measure" value="0" min="0" style="width:90px;">
+
                     <button id="btn-start" class="success" onclick="startMeasurement()">▶ Start pomiaru</button>
                     <button id="btn-stop" class="danger" onclick="stopMeasurement()" disabled>■ Stop pomiaru</button>
                 </div>
@@ -330,6 +361,7 @@
                 </h2>
 
                 <div class="stats-bar" id="archive-meta-bar"></div>
+                <div id="archive-error-box" style="display:none;"></div>
                 <div id="archive-txt-files" class="files-list"></div>
 
                 <div class="row" style="margin-top:12px;">

@@ -137,6 +137,51 @@ body {
 }
 .banner.visible { display: flex; }
 
+.banner.error-banner {
+    background: rgba(239, 68, 68, 0.14);
+    border-color: var(--danger);
+    color: #fecaca;
+}
+
+.session-error-panel {
+    margin-top: 10px;
+    padding: 12px 14px;
+    border-radius: 8px;
+    background: rgba(239, 68, 68, 0.11);
+    border: 1px solid var(--danger);
+}
+.session-error-panel.warn-only {
+    background: rgba(245, 158, 11, 0.11);
+    border-color: var(--warning);
+}
+.session-error-title {
+    font-weight: 700;
+    font-size: 0.9rem;
+    color: #fca5a5;
+    margin-bottom: 6px;
+}
+.session-error-panel.warn-only .session-error-title { color: #fde68a; }
+.error-log-list {
+    margin: 6px 0 0;
+    padding: 8px 10px;
+    list-style: none;
+    background: #070b14;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    max-height: 180px;
+    overflow-y: auto;
+    font-family: ui-monospace, Consolas, monospace;
+    font-size: 0.78rem;
+}
+.error-log-list li {
+    padding: 3px 0;
+    border-bottom: 1px solid rgba(51, 65, 85, 0.45);
+}
+.error-log-list li:last-child { border-bottom: none; }
+.lvl-ERROR { color: #f87171; font-weight: 700; }
+.lvl-WARNING { color: #fbbf24; font-weight: 700; }
+.lvl-INFO { color: #38bdf8; font-weight: 700; }
+
 .toast {
     position: fixed;
     bottom: 20px;

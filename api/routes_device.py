@@ -238,7 +238,15 @@ def start_measurement():
     body = request.get_json(silent=True) or {}
     limit = int(body.get("limit", 0))
     name = body.get("name")
-    result = _controller().start_measurement(user=g.user, limit=limit, session_name=name)
+    duration = body.get("duration_seconds")
+    if duration is None:
+        duration = body.get("duration", 0)
+    result = _controller().start_measurement(
+        user=g.user,
+        limit=limit,
+        session_name=name,
+        duration_seconds=duration,
+    )
     return jsonify(result), 200
 
 

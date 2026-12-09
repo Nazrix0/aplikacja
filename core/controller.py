@@ -1,6 +1,7 @@
 """Centralny kontroler sprzętowy TDC: zarządza stanem pomiaru, wątkami, blokadami i synchronizacją."""
 
 import logging
+import re
 import threading
 import time
 from typing import Any, Dict, List, Optional
@@ -12,6 +13,47 @@ from core.simulator import MockTDCDevice
 from core.storage import MeasurementStorage, utc_now_iso
 
 logger = logging.getLogger(__name__)
+
+
+def parse_duration_seconds(value: Any) -> float:
+    """
+    Parsuje czas trwania pomiaru na sekundy:
+    - liczby (np. 3600 -> 3600.0 s),
+    - napisy z jednostką (np. '30s', '10m', '1h', '6h', '1d', '1.5h'),
+    - None / '' / 0 -> 0.0 (brak limitu czasu).
+    """
+    if value is None or value == "":
+        return 0.0
+    if isinstance(value, (int, float)):
+        secs = float(value)
+        if secs < 0:
+            raise ValueError("Czas trwania pomiaru nie może być ujemny.")
+        return secs
+
+    text = str(value).strip().lower()
+    if text in ("0", "none", "brak", "inf"):
+        return 0.0
+
+    match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)\s*(s|sec|sek|m|min|h|godz|d|dni|day)?", text)
+    if not match:
+        raise ValueError(
+            f"Nieprawidłowy format czasu trwania: '{value}'. Użyj np. 30s, 10m, 1h, 1d lub liczby sekund."
+        )
+    amount = float(match.group(1))
+    unit = match.group(2) or "s"
+    multipliers = {
+        "s": 1.0,
+        "sec": 1.0,
+        "sek": 1.0,
+        "m": 60.0,
+        "min": 60.0,
+        "h": 3600.0,
+        "godz": 3600.0,
+        "d": 86400.0,
+        "dni": 86400.0,
+        "day": 86400.0,
+    }
+    return amount * multipliers[unit]
 
 
 class DeviceBusyError(RuntimeError):
@@ -43,10 +85,19 @@ class TDCController:
         self._current_session_id: Optional[int] = None
         self._started_by: Optional[str] = None
         self._started_at: Optional[str] = None
+        self._started_monotonic: Optional[float] = None
         self._sample_limit: int = 0
+        self._duration_limit_s: float = 0.0
         self._sample_count: int = 0
+        self._error_count: int = 0
         self._last_values: Dict[int, Dict[str, Any]] = {}
         self._last_error: Optional[str] = None
+        self._last_error_session_id: Optional[int] = None
+
+        # Parametry odporności wielogodzinnych pomiarów (retry + auto-reconnect + porcjowanie odczytu)
+        self.max_consecutive_errors: int = 5
+        self.retry_base_delay: float = 0.5
+        self.max_read_chunk: int = 32
 
         self._stop_event = threading.Event()
         self._meas_thread: Optional[threading.Thread] = None
@@ -295,11 +346,13 @@ class TDCController:
         user: Dict[str, str],
         limit: int = 0,
         session_name: Optional[str] = None,
+        duration_seconds: Any = 0.0,
     ) -> Dict[str, Any]:
-        """Rozpoczyna pomiar w wątku w tle i zakłada nową sesję w folderze zalogowanego użytkownika."""
+        """Rozpoczyna pomiar w wątku w tle (z opcjonalnym limitem próbek i/lub czasu trwania)."""
         limit = int(limit)
         if limit < 0:
             raise ValueError("Limit próbek nie może być ujemny.")
+        duration_s = parse_duration_seconds(duration_seconds)
 
         with self._state_lock:
             if self._is_measuring:
@@ -324,35 +377,48 @@ class TDCController:
             user_folder=user["folder"],
             active_channels=active_channels,
             sample_limit=limit,
+            duration_limit_s=duration_s,
             name=session_name,
             config_snapshot=meas_cfg,
         )
 
+        started_mono = time.monotonic()
         with self._state_lock:
             self._is_measuring = True
             self._current_session_id = session_info["id"]
             self._started_by = user["username"]
             self._started_at = utc_now_iso()
+            self._started_monotonic = started_mono
             self._sample_limit = limit
+            self._duration_limit_s = duration_s
             self._sample_count = 0
+            self._error_count = 0
             self._last_values = {}
             self._last_error = None
             self._stop_event.clear()
 
             self._meas_thread = threading.Thread(
                 target=self._measurement_loop,
-                args=(session_info["id"], active_channels, limit, float(meas_cfg.get("read_interval", 0.05))),
+                args=(
+                    session_info["id"],
+                    active_channels,
+                    limit,
+                    duration_s,
+                    started_mono,
+                    float(meas_cfg.get("read_interval", 0.05)),
+                ),
                 daemon=True,
                 name=f"tdc-meas-{session_info['id']}",
             )
             self._meas_thread.start()
 
         logger.info(
-            "[Controller] Start pomiaru: sesja #%s, user=%s, kanały=%s, limit=%s",
+            "[Controller] Start pomiaru: sesja #%s, user=%s, kanały=%s, limit=%s, czas=%.1fs",
             session_info["id"],
             user["username"],
             active_channels,
             limit,
+            duration_s,
         )
         return {
             "message": start_resp or "OK",
@@ -381,6 +447,8 @@ class TDCController:
                 self._current_session_id = None
                 self._started_by = None
                 self._started_at = None
+                self._started_monotonic = None
+                self._duration_limit_s = 0.0
 
         if not still_running:
             finished_session = self.storage.get_session(session_id) if session_id is not None else None
@@ -408,57 +476,168 @@ class TDCController:
             "status": self.get_status(),
         }
 
+    def _attempt_reconnect_during_measurement(self, session_id: int) -> None:
+        """Próbuje bezpiecznie ponownie otworzyć port szeregowy i wznowić odczyt bez przerywania sesji."""
+        with self._cmd_lock:
+            try:
+                self._device.disconnect()
+            except Exception:
+                pass
+            self._device.connect()
+            try:
+                self._device.start_measurement(0)
+            except Exception as exc:
+                logger.warning("[Controller] Reconnect: błąd measStart 0: %s", exc)
+        self.storage.append_session_error(
+            session_id,
+            "INFO",
+            "Ponownie połączono z portem szeregowym i wznowiono komunikację.",
+        )
+
     def _measurement_loop(
         self,
         session_id: int,
         active_channels: List[int],
         limit: int,
+        duration_limit_s: float,
+        started_mono: float,
         read_interval: float,
     ) -> None:
         last_ts_by_ch: Dict[int, int] = {}
         overflow_by_ch: Dict[int, int] = {}
         final_status = "stopped"
+        fatal_error: Optional[str] = None
+        consecutive_errors = 0
 
         try:
             while not self._stop_event.is_set():
-                with self._cmd_lock:
-                    count = self._device.get_data_count()
-                    raw_response = self._device.read_data_hex(count) if count > 0 else ""
+                # 1. Sprawdzenie limitu czasu trwania pomiaru (np. 1h, 1d)
+                if duration_limit_s > 0 and (time.monotonic() - started_mono) >= duration_limit_s:
+                    final_status = "completed"
+                    logger.info(
+                        "[Controller] Osiągnięto zadany czas pomiaru (%.1fs) dla sesji #%s.",
+                        duration_limit_s,
+                        session_id,
+                    )
+                    break
 
-                if raw_response and "Too much data" not in raw_response:
-                    parsed = parse_raw_data(raw_response, last_ts_by_ch, overflow_by_ch)
-                    filtered = [m for m in parsed if m.channel in active_channels]
+                try:
+                    with self._cmd_lock:
+                        count = self._device.get_data_count()
+                        to_read = min(count, self.max_read_chunk) if count > 0 else 0
+                        raw_response = self._device.read_data_hex(to_read) if to_read > 0 else ""
 
-                    if limit > 0:
+                    if raw_response and "Too much data" not in raw_response:
+                        parsed = parse_raw_data(raw_response, last_ts_by_ch, overflow_by_ch)
+                        filtered = [m for m in parsed if m.channel in active_channels]
+
+                        if limit > 0:
+                            with self._state_lock:
+                                remaining = max(0, limit - self._sample_count)
+                            filtered = filtered[:remaining]
+
+                        if filtered:
+                            self.storage.append_measurements(session_id, filtered)
+                            now_iso = utc_now_iso()
+                            with self._state_lock:
+                                self._sample_count += len(filtered)
+                                for m in filtered:
+                                    self._last_values[m.channel] = {
+                                        "timestamp": now_iso,
+                                        "raw_hex": m.raw_hex,
+                                        "parsed_value": str(m.parsed_value_ns),
+                                        "value_ns": float(m.parsed_value_ns),
+                                        "event_cnt": m.event_cnt,
+                                    }
+                                reached = limit > 0 and self._sample_count >= limit
+                            if reached:
+                                final_status = "completed"
+                                break
+
+                    # Pomyślna iteracja resetuje licznik kolejnych błędów
+                    consecutive_errors = 0
+
+                except Exception as exc:
+                    consecutive_errors += 1
+                    err_text = f"{type(exc).__name__}: {exc}"
+                    logger.warning(
+                        "[Controller] Chwilowy błąd sesji #%s (%d/%d): %s",
+                        session_id,
+                        consecutive_errors,
+                        self.max_consecutive_errors,
+                        err_text,
+                    )
+                    with self._state_lock:
+                        self._error_count += 1
+                        self._last_error = err_text
+                        self._last_error_session_id = session_id
+
+                    try:
+                        self.storage.append_session_error(
+                            session_id,
+                            "WARNING",
+                            f"Próba {consecutive_errors}/{self.max_consecutive_errors} — {err_text}",
+                        )
+                    except Exception:
+                        pass
+
+                    if consecutive_errors >= self.max_consecutive_errors:
+                        fatal_error = (
+                            f"Przerwano pomiar po {consecutive_errors} kolejnych błędach. "
+                            f"Ostatni błąd: {err_text}"
+                        )
+                        final_status = "error"
+                        logger.error("[Controller] Sesja #%s zakończona błędem: %s", session_id, fatal_error)
                         with self._state_lock:
-                            remaining = max(0, limit - self._sample_count)
-                        filtered = filtered[:remaining]
+                            self._last_error = fatal_error
+                            self._last_error_session_id = session_id
+                        try:
+                            self.storage.append_session_error(session_id, "ERROR", fatal_error)
+                        except Exception:
+                            pass
+                        break
 
-                    if filtered:
-                        self.storage.append_measurements(session_id, filtered)
-                        now_iso = utc_now_iso()
-                        with self._state_lock:
-                            self._sample_count += len(filtered)
-                            for m in filtered:
-                                self._last_values[m.channel] = {
-                                    "timestamp": now_iso,
-                                    "raw_hex": m.raw_hex,
-                                    "parsed_value": str(m.parsed_value_ns),
-                                    "value_ns": float(m.parsed_value_ns),
-                                    "event_cnt": m.event_cnt,
-                                }
-                            reached = limit > 0 and self._sample_count >= limit
-                        if reached:
-                            final_status = "completed"
-                            break
+                    # Krótki backoff przed ponowieniem i próba auto-reconnect jeśli port rozłączony
+                    backoff = min(self.retry_base_delay * (2 ** (consecutive_errors - 1)), 5.0)
+                    if self._stop_event.wait(backoff):
+                        break
 
-                self._stop_event.wait(max(0.01, read_interval))
+                    if not self._device.is_connected or isinstance(exc, ConnectionError):
+                        try:
+                            self._attempt_reconnect_during_measurement(session_id)
+                        except Exception as re_exc:
+                            logger.warning("[Controller] Reconnect nie powiódł się: %s", re_exc)
+                            try:
+                                self.storage.append_session_error(
+                                    session_id,
+                                    "WARNING",
+                                    f"Nieudane ponowne połączenie: {type(re_exc).__name__}: {re_exc}",
+                                )
+                            except Exception:
+                                pass
+                    continue
+
+                # Czekaj interwał (ale nie dłużej niż pozostały czas limitu)
+                wait_s = max(0.01, read_interval)
+                if duration_limit_s > 0:
+                    rem = duration_limit_s - (time.monotonic() - started_mono)
+                    if rem <= 0:
+                        final_status = "completed"
+                        break
+                    wait_s = min(wait_s, rem)
+                self._stop_event.wait(wait_s)
 
         except Exception as exc:
+            fatal_error = f"Nieoczekiwany błąd krytyczny pętli: {type(exc).__name__}: {exc}"
             final_status = "error"
-            logger.error("[Controller] Błąd w pętli pomiarowej sesji #%s: %s", session_id, exc)
+            logger.error("[Controller] Błąd krytyczny sesji #%s: %s", session_id, fatal_error)
             with self._state_lock:
-                self._last_error = str(exc)
+                self._last_error = fatal_error
+                self._last_error_session_id = session_id
+            try:
+                self.storage.append_session_error(session_id, "ERROR", fatal_error)
+            except Exception:
+                pass
         finally:
             if final_status in ("completed", "error"):
                 with self._cmd_lock:
@@ -467,16 +646,28 @@ class TDCController:
                             self._device.stop_measurement()
                     except Exception:
                         pass
-                self.storage.finish_session(session_id, status=final_status)
+                self.storage.finish_session(session_id, status=final_status, error_message=fatal_error)
                 with self._state_lock:
                     self._is_measuring = False
                     self._current_session_id = None
                     self._started_by = None
                     self._started_at = None
+                    self._started_monotonic = None
+                    self._duration_limit_s = 0.0
 
     def get_status(self) -> Dict[str, Any]:
         cfg = self.config_manager.get()
         with self._state_lock:
+            elapsed_s = (
+                round(time.monotonic() - self._started_monotonic, 1)
+                if (self._is_measuring and self._started_monotonic is not None)
+                else 0.0
+            )
+            remaining_s = (
+                round(max(0.0, self._duration_limit_s - elapsed_s), 1)
+                if (self._is_measuring and self._duration_limit_s > 0)
+                else None
+            )
             return {
                 "connected": self._device.is_connected,
                 "device_mode": self._device.mode_name,
@@ -490,6 +681,10 @@ class TDCController:
                 "started_at": self._started_at,
                 "sample_count": self._sample_count,
                 "sample_limit": self._sample_limit,
+                "duration_limit_s": self._duration_limit_s,
+                "elapsed_s": elapsed_s,
+                "remaining_s": remaining_s,
+                "error_count": self._error_count,
                 "available_channels": cfg["measurement"]["available_channels"],
                 "active_channels": cfg["measurement"]["active_channels"],
                 "thresholds": cfg["measurement"]["thresholds"],
@@ -500,6 +695,7 @@ class TDCController:
                 "detrend_period_ns": cfg["measurement"]["detrend_period_ns"],
                 "last_values": {str(k): v for k, v in self._last_values.items()},
                 "last_error": self._last_error,
+                "last_error_session_id": self._last_error_session_id,
             }
 
     def shutdown(self) -> None:
