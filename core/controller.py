@@ -497,10 +497,11 @@ class TDCController:
             self._device.connect()
             if isinstance(self._device, MockTDCDevice):
                 self._device.start_measurement(0)
+            active_port = getattr(self._device, "resolved_port", None) or getattr(self._device, "port", "mock")
         self.storage.append_session_error(
             session_id,
             "INFO",
-            "Ponownie połączono z portem szeregowym i wznowiono komunikację.",
+            f"Ponownie połączono z portem szeregowym ({active_port}) i wznowiono komunikację.",
         )
 
     def _measurement_loop(
@@ -680,7 +681,8 @@ class TDCController:
             return {
                 "connected": self._device.is_connected,
                 "device_mode": self._device.mode_name,
-                "port": cfg["device"]["port"],
+                "port": getattr(self._device, "resolved_port", None) or cfg["device"]["port"],
+                "configured_port": cfg["device"]["port"],
                 "baudrate": cfg["device"]["baudrate"],
                 "data_cnt_command": cfg["device"].get("data_cnt_command", "dataCnt"),
                 "is_measuring": self._is_measuring,

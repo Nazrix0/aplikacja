@@ -119,3 +119,18 @@ def test_serial_device_no_deadlock_on_serial_exception():
 
     assert dev.is_connected is False
     fake_ser.close.assert_called_once()
+
+
+def test_serial_device_disconnects_on_oserror_errno5():
+    """Weryfikuje, że surowy OSError [Errno 5] (reset FTDI/USB na Linuxie) zamyka port i rzuca ConnectionError."""
+    dev = SerialTDCDevice("/dev/ttyUSB1", 115200)
+    fake_ser = MagicMock()
+    fake_ser.is_open = True
+    type(fake_ser).in_waiting = property(lambda self: (_ for _ in ()).throw(OSError(5, "Input/output error")))
+    dev.ser = fake_ser
+
+    with pytest.raises(ConnectionError, match="Input/output error"):
+        dev.send_command("dataCnt")
+
+    assert dev.is_connected is False
+    fake_ser.close.assert_called_once()

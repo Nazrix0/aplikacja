@@ -35,20 +35,39 @@ def list_available_serial_ports() -> List[Dict[str, str]]:
     return ports
 
 
-def detect_serial_port(ports: Optional[List[Dict[str, str]]] = None) -> Optional[str]:
+def detect_serial_port(
+    ports: Optional[List[Dict[str, str]]] = None,
+    preferred_hwid: Optional[str] = None,
+) -> Optional[str]:
     """
     Automatycznie wybiera najbardziej prawdopodobny port USB/Serial dla TIA-V110.
-    Preferuje konwertery USB-Serial (ttyUSB, ttyACM, USB/FTDI/CP210/CH340/PIK),
-    a w ostateczności zwraca pierwszy dostępny port w systemie.
+    Priorytety:
+    1. Dokładne dopasowanie zapisanego HWID / VID:PID (np. po przeskoku ttyUSB1 -> ttyUSB2),
+    2. Konwerter FTDI FT232H używany w TIA-V110 (0403:6014, Single RS232-HS, PIK/TIA),
+    3. Pozostałe konwertery USB-Serial (ttyUSB, ttyACM, FTDI, CP210, CH340),
+    4. Pierwszy dostępny port w systemie.
     """
     candidates = list_available_serial_ports() if ports is None else ports
     if not candidates:
         return None
 
-    preferred_markers = ("pik", "tia", "ttyusb", "ttyacm", "usb", "ftdi", "cp210", "ch340")
+    if preferred_hwid:
+        hwid_key = preferred_hwid.split("LOCATION=")[0].strip().lower()
+        for item in candidates:
+            cand_hwid = (item.get("hwid") or "").lower()
+            if hwid_key and hwid_key in cand_hwid:
+                return item["device"]
+
+    tia_markers = ("0403:6014", "single rs232", "ft232h", "pik", "tia")
     for item in candidates:
         blob = f"{item.get('device', '')} {item.get('description', '')} {item.get('hwid', '')}".lower()
-        if any(marker in blob for marker in preferred_markers):
+        if any(marker in blob for marker in tia_markers):
+            return item["device"]
+
+    usb_markers = ("ttyusb", "ttyacm", "ftdi", "usb", "cp210", "ch340")
+    for item in candidates:
+        blob = f"{item.get('device', '')} {item.get('description', '')} {item.get('hwid', '')}".lower()
+        if any(marker in blob for marker in usb_markers):
             return item["device"]
 
     return candidates[0]["device"]
@@ -156,6 +175,7 @@ class SerialTDCDevice(BaseTDCDevice):
         super().__init__(data_cnt_command=data_cnt_command)
         self.port = port
         self.resolved_port: Optional[str] = None
+        self._last_hwid: Optional[str] = None
         self.baudrate = baudrate
         self.timeout = timeout
         self.write_timeout = timeout
@@ -173,14 +193,32 @@ class SerialTDCDevice(BaseTDCDevice):
     def mode_name(self) -> str:
         return "serial"
 
+    def _open_serial_port(self, target_port: str) -> None:
+        self.ser = serial.Serial(
+            target_port,
+            self.baudrate,
+            timeout=self.timeout,
+            write_timeout=self.write_timeout,
+        )
+        self.resolved_port = target_port
+        self.ser.reset_input_buffer()
+        self.ser.reset_output_buffer()
+        # Zapamiętaj HWID (VID:PID) podłączonego portu na wypadek przeskoku ttyUSB1 -> ttyUSB2
+        for info in list_available_serial_ports():
+            if info.get("device") == target_port and info.get("hwid"):
+                self._last_hwid = info["hwid"]
+                break
+        logger.info("[Serial] Połączono z portem %s (%d bps)", target_port, self.baudrate)
+
     def connect(self) -> None:
         with self._lock:
             if self.ser and self.ser.is_open:
                 return
 
             target_port = self.port
-            if str(self.port).strip().lower() == "auto":
-                detected = detect_serial_port()
+            is_auto = str(self.port).strip().lower() == "auto"
+            if is_auto:
+                detected = detect_serial_port(preferred_hwid=self._last_hwid)
                 if not detected:
                     raise ConnectionError(
                         "Tryb 'auto': nie wykryto żadnego portu szeregowego. "
@@ -190,19 +228,37 @@ class SerialTDCDevice(BaseTDCDevice):
                 logger.info("[Serial] Automatycznie wykryto port szeregowy: %s", target_port)
 
             try:
-                self.ser = serial.Serial(
-                    target_port,
-                    self.baudrate,
-                    timeout=self.timeout,
-                    write_timeout=self.write_timeout,
-                )
-                self.resolved_port = target_port
-                self.ser.reset_input_buffer()
-                self.ser.reset_output_buffer()
-                logger.info("[Serial] Połączono z portem %s (%d bps)", target_port, self.baudrate)
-            except serial.SerialException as exc:
+                self._open_serial_port(target_port)
+            except (serial.SerialException, OSError) as exc:
                 self.ser = None
                 self.resolved_port = None
+
+                # Jeśli na Linuxie port USB przeskoczył po resecie (np. /dev/ttyUSB1 -> /dev/ttyUSB2),
+                # spróbuj automatycznie odnaleźć ten sam konwerter FTDI pod nowym numerem.
+                if not is_auto and (
+                    str(target_port).startswith("/dev/ttyUSB") or str(target_port).startswith("/dev/ttyACM")
+                ):
+                    other_ports = [
+                        p for p in list_available_serial_ports() if p.get("device") != target_port
+                    ]
+                    fallback = detect_serial_port(ports=other_ports, preferred_hwid=self._last_hwid)
+                    if fallback and (
+                        fallback.startswith("/dev/ttyUSB") or fallback.startswith("/dev/ttyACM")
+                    ):
+                        try:
+                            logger.warning(
+                                "[Serial] Port %s niedostępny (%s) — próba ponownego połączenia na %s...",
+                                target_port,
+                                exc,
+                                fallback,
+                            )
+                            self._open_serial_port(fallback)
+                            return
+                        except (serial.SerialException, OSError) as fb_exc:
+                            self.ser = None
+                            self.resolved_port = None
+                            logger.error("[Serial] Fallback na port %s również nie powiódł się: %s", fallback, fb_exc)
+
                 logger.error("[Serial] Nie można otworzyć portu %s: %s", target_port, exc)
                 raise ConnectionError(f"Błąd otwarcia portu szeregowego {target_port}: {exc}") from exc
 
@@ -258,7 +314,8 @@ class SerialTDCDevice(BaseTDCDevice):
                 logger.error("[Serial] Timeout podczas komendy '%s': %s", command, exc)
                 self.disconnect()
                 raise ConnectionError(f"Timeout portu szeregowego przy komendzie '{command}'") from exc
-            except serial.SerialException as exc:
+            except (serial.SerialException, OSError) as exc:
+                # Na Linuxie reset USB/FTDI często rzuca surowy OSError [Errno 5] (EIO) w in_waiting/flush()
                 logger.error("[Serial] Utracono połączenie przy komendzie '%s': %s", command, exc)
                 self.disconnect()
                 raise ConnectionError(f"Utracono połączenie z urządzeniem: {exc}") from exc
