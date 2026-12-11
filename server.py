@@ -1,4 +1,4 @@
-"""Główny serwer sprzętowy TDC: właściciel portu szeregowego TIA-V110 + API + panel WWW."""
+"""Główny serwer sprzętowy TDC: właściciel portu szeregowego TIA-V110 + API (TLS 1.3) + panel WWW."""
 
 import argparse
 import atexit
@@ -11,15 +11,23 @@ from api.app import create_app
 from core.config import ConfigManager
 from core.controller import TDCController
 from core.storage import MeasurementStorage
+from core.tls import build_tls13_server_context, ensure_tls_certificate, resolve_secret_key
 
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="Serwer sprzętowy TDC (TIA-V110): backend Serial + REST API + panel WWW offline."
+        description="Serwer sprzętowy TDC (TIA-V110): backend Serial + REST API (TLS 1.3) + panel WWW offline."
     )
     parser.add_argument("--config", default="config.json", help="Ścieżka do pliku config.json")
-    parser.add_argument("--host", default=None, help="Adres nasłuchiwania HTTP (nadpisuje config.json)")
-    parser.add_argument("--port", type=int, default=None, help="Port HTTP (nadpisuje config.json)")
+    parser.add_argument("--host", default=None, help="Adres nasłuchiwania (nadpisuje config.json)")
+    parser.add_argument("--port", type=int, default=None, help="Port TCP (nadpisuje config.json)")
+    parser.add_argument("--tls-cert", default=None, help="Ścieżka do certyfikatu PEM (nadpisuje config.json)")
+    parser.add_argument("--tls-key", default=None, help="Ścieżka do klucza prywatnego PEM (nadpisuje config.json)")
+    parser.add_argument(
+        "--no-tls",
+        action="store_true",
+        help="Wyłącz szyfrowanie TLS 1.3 (tryb awaryjny HTTP — niezalecane w sieci)",
+    )
     parser.add_argument(
         "--mock",
         action="store_true",
@@ -66,15 +74,36 @@ def main():
 
     signal.signal(signal.SIGTERM, _handle_sigterm)
 
+    api_cfg = cfg["api"]
+    tls_enabled = bool(api_cfg.get("tls_enabled", True)) and not args.no_tls
+    cert_path = args.tls_cert or api_cfg.get("tls_cert", "certs/server.crt")
+    key_path = args.tls_key or api_cfg.get("tls_key", "certs/server.key")
+    token_ttl_s = int(api_cfg.get("token_ttl_seconds", 43200))
+    login_max_attempts = int(api_cfg.get("login_max_attempts", 5))
+    login_lockout_s = int(api_cfg.get("login_lockout_seconds", 300))
+
+    ssl_ctx = None
+    if tls_enabled:
+        cert_path, key_path = ensure_tls_certificate(cert_path=cert_path, key_path=key_path)
+        ssl_ctx = build_tls13_server_context(cert_path=cert_path, key_path=key_path)
+
+    secret_key = resolve_secret_key(api_cfg.get("secret_key"))
+
     app = create_app(
         controller=controller,
         storage=storage,
-        secret_key=cfg["api"].get("secret_key", "tdc-local-secret-change-me"),
+        secret_key=secret_key,
+        token_ttl_seconds=token_ttl_s,
+        login_max_attempts=login_max_attempts,
+        login_lockout_seconds=login_lockout_s,
+        tls_enabled=tls_enabled,
     )
 
-    host = args.host or cfg["api"]["host"]
-    port = args.port or int(cfg["api"]["port"])
-    debug = bool(cfg["api"].get("debug", False))
+    host = args.host or api_cfg["host"]
+    port = args.port or int(api_cfg["port"])
+    debug = bool(api_cfg.get("debug", False))
+    scheme = "https" if tls_enabled else "http"
+    tls_desc = f"TLS 1.3 ({os.path.abspath(cert_path)})" if tls_enabled else "WYŁĄCZONY (HTTP)"
 
     print("===========================================================")
     print("        SERWER SPRZĘTOWY TDC (TIA-V110) - START            ")
@@ -82,12 +111,21 @@ def main():
     print(f"  Tryb urządzenia : {controller.device.mode_name.upper()}")
     print(f"  Port szeregowy  : {cfg['device']['port']} @ {cfg['device']['baudrate']} bps")
     print(f"  Aktywne kanały  : {cfg['measurement']['active_channels']} (z {cfg['measurement']['available_channels']})")
-    print(f"  Panel WWW / API : http://{host}:{port}")
+    print(f"  Panel WWW / API : {scheme}://{host}:{port}")
+    print(f"  Szyfrowanie     : {tls_desc}")
+    print(f"  Limit logowania : {login_max_attempts} prób / blokada {login_lockout_s} s | TTL tokenu: {token_ttl_s} s")
     print(f"  Katalog danych  : {os.path.abspath(cfg['storage']['output_dir'])}")
     print("===========================================================")
 
     try:
-        app.run(host=host, port=port, debug=debug, use_reloader=False, threaded=True)
+        app.run(
+            host=host,
+            port=port,
+            debug=debug,
+            use_reloader=False,
+            threaded=True,
+            ssl_context=ssl_ctx,
+        )
     finally:
         controller.shutdown()
 

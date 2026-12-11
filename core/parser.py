@@ -289,6 +289,7 @@ def compute_pair_differences(
                     "value_a_ns": item["value_a_ns"],
                     "value_b_ns": item["value_b_ns"],
                     "diff_ns": decimal_to_plain_str(d),
+                    "display_diff_ns": decimal_to_plain_str(display_diff),
                     "plot_value_ns": float(display_diff),
                 }
             )

@@ -11,19 +11,32 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from core.tls import build_tls13_client_context
+
 
 class TDCClientError(RuntimeError):
     """Błąd komunikacji z serwerem API TDC."""
 
 
 class TDCClient:
-    """Lekki klient HTTP dla server.py (bez zewnętrznych bibliotek)."""
+    """Lekki klient HTTPS (TLS 1.3) / HTTP dla server.py (bez zewnętrznych bibliotek)."""
 
-    def __init__(self, base_url: str = "http://127.0.0.1:5000", timeout: float = 10.0):
+    def __init__(
+        self,
+        base_url: str = "https://127.0.0.1:5000",
+        timeout: float = 10.0,
+        ca_cert: Optional[str] = None,
+        verify_tls: bool = False,
+    ):
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.token: Optional[str] = None
         self.user: Optional[Dict[str, str]] = None
+        self._ssl_context = (
+            build_tls13_client_context(cafile=ca_cert, verify=bool(verify_tls or ca_cert))
+            if self.base_url.lower().startswith("https://")
+            else None
+        )
 
     def _request(
         self,
@@ -43,7 +56,7 @@ class TDCClient:
 
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with urllib.request.urlopen(req, timeout=self.timeout, context=self._ssl_context) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
                 if not expect_json:
                     return raw
@@ -301,7 +314,9 @@ def interactive_menu(client: TDCClient) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Klient CLI sterowania serwerem TDC (TIA-V110).")
-    parser.add_argument("--url", default=os.environ.get("TDC_URL", "http://127.0.0.1:5000"), help="Adres URL server.py")
+    parser.add_argument("--url", default=os.environ.get("TDC_URL", "https://127.0.0.1:5000"), help="Adres URL server.py (domyślnie https://127.0.0.1:5000)")
+    parser.add_argument("--ca-cert", default=os.environ.get("TDC_CA_CERT"), help="Opcjonalna ścieżka do certyfikatu PEM serwera (np. certs/server.crt)")
+    parser.add_argument("--verify-tls", action="store_true", help="Wymuś ścisłą weryfikację certyfikatu TLS serwera")
     parser.add_argument("-u", "--user", default=os.environ.get("TDC_USER"), help="Login użytkownika")
     parser.add_argument("-p", "--password", default=os.environ.get("TDC_PASS"), help="Hasło użytkownika")
 
@@ -363,7 +378,7 @@ def run_cli(argv=None, client: Optional[TDCClient] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    cli_client = client or TDCClient(args.url)
+    cli_client = client or TDCClient(args.url, ca_cert=args.ca_cert, verify_tls=args.verify_tls)
 
     username = args.user
     password = args.password

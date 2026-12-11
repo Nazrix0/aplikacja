@@ -677,11 +677,21 @@ async function plotView(ctx, resetZoom = false) {
                     name: label,
                     color,
                     mean: p.subtractMean ? 0 : data.mean_float,
-                    points: (data.points || []).map((pt) => ({
-                        x: pt.index,
-                        y: pt.plot_value_ns,
-                        meta: { xTitle: "Próbka", exact: formatDecimalString(pt.diff_ns, 6), timestamp: pt.timestamp },
-                    })),
+                    points: (data.points || []).map((pt) => {
+                        const shownStr = p.subtractMean && pt.display_diff_ns !== undefined
+                            ? pt.display_diff_ns
+                            : pt.diff_ns;
+                        return {
+                            x: pt.index,
+                            y: pt.plot_value_ns,
+                            meta: {
+                                xTitle: "Próbka",
+                                exact: formatDecimalString(shownStr, 6),
+                                fullExact: p.subtractMean ? formatDecimalString(pt.diff_ns, 6) : null,
+                                timestamp: pt.timestamp,
+                            },
+                        };
+                    }),
                 });
                 if (data.count > 0) {
                     const skipped = (data.unmatched_a || 0) + (data.unmatched_b || 0);

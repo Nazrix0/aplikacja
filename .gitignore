@@ -5,3 +5,5 @@ __pycache__/
 wyniki_pomiarow/
 wheels/
 *.tmp
+certs/
+.secret_key

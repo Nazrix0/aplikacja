@@ -37,6 +37,12 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "port": 5000,
         "debug": False,
         "secret_key": "tdc-local-secret-change-me",
+        "tls_enabled": True,
+        "tls_cert": "certs/server.crt",
+        "tls_key": "certs/server.key",
+        "token_ttl_seconds": 43200,
+        "login_max_attempts": 5,
+        "login_lockout_seconds": 300,
     },
 }
 

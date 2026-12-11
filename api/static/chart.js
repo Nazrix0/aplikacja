@@ -309,12 +309,31 @@ class TDCChart {
             const xDesc = this.xUnit
                 ? `${this._fmtVal(best.pt.x)} ${this.xUnit}`
                 : `#${best.pt.x}`;
-            const yText = meta.exact ? `${meta.exact} ${this.yUnit}` : `${this._fmtVal(best.pt.y)} ${this.yUnit}`;
+            const yAxis = this._buildAxisTicks(b.yMin, b.yMax, this.yScale, 6, true);
+            const yRawText = meta.exact ? `${meta.exact} ${this.yUnit}` : `${this._fmtVal(best.pt.y)} ${this.yUnit}`;
             const lines = [
                 `<strong style="color:${best.series.color}">${best.series.name}</strong>`,
                 `${meta.xTitle || "X"}: <strong>${xDesc}</strong>`,
-                `Wartość: <strong>${yText}</strong>`,
             ];
+            if (yAxis.offset !== 0) {
+                const axisRelStr = meta.exact
+                    ? this._subtractIntFromDecimalStr(meta.exact, yAxis.offset)
+                    : null;
+                const relNum = best.pt.y - yAxis.offset;
+                const axisValText = axisRelStr !== null
+                    ? `${axisRelStr} ${this.yUnit}`
+                    : `${relNum >= 0 ? "+" : ""}${this._fmtVal(relNum)} ${this.yUnit}`;
+                lines.push(`Wartość (oś Y): <strong>${axisValText}</strong>`);
+                lines.push(`<span style="color:#94a3b8">Pełna: ${this._groupThousands(meta.exact || this._fmtVal(best.pt.y))} ${this.yUnit}</span>`);
+            } else if (meta.fullExact) {
+                const signedVal = meta.exact && !meta.exact.startsWith("-") && !meta.exact.startsWith("+")
+                    ? `+${meta.exact}`
+                    : (meta.exact || this._fmtVal(best.pt.y));
+                lines.push(`Wartość (oś Y): <strong>${signedVal} ${this.yUnit}</strong>`);
+                lines.push(`<span style="color:#94a3b8">Pełna (A−B): ${this._groupThousands(meta.fullExact)} ${this.yUnit}</span>`);
+            } else {
+                lines.push(`Wartość: <strong>${yRawText}</strong>`);
+            }
             if (meta.timestamp) lines.push(`Czas: ${new Date(meta.timestamp).toLocaleTimeString()}`);
             this.tooltip.innerHTML = lines.join("<br>");
             this.tooltip.style.display = "block";
@@ -329,6 +348,35 @@ class TDCChart {
             this.tooltip.style.display = "none";
         }
         this.render();
+    }
+
+    _groupThousands(valStr) {
+        const str = String(valStr).trim();
+        const parts = str.split(".");
+        parts[0] = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, " ");
+        return parts.join(".");
+    }
+
+    _subtractIntFromDecimalStr(str, offsetInt) {
+        const clean = String(str).replace(/\s+/g, "");
+        const m = clean.match(/^([+-]?)(\d+)(?:\.(\d+))?$/);
+        if (!m || !Number.isSafeInteger(offsetInt) || typeof BigInt === "undefined") return null;
+        try {
+            const sign = m[1] === "-" ? -1n : 1n;
+            const intPart = BigInt(m[2]);
+            const fracStr = m[3] || "";
+            const scale = 10n ** BigInt(fracStr.length);
+            const valScaled = sign * (intPart * scale + BigInt(fracStr || "0"));
+            const diffScaled = valScaled - BigInt(offsetInt) * scale;
+            const outSign = diffScaled < 0n ? "-" : "+";
+            const absScaled = diffScaled < 0n ? -diffScaled : diffScaled;
+            const outInt = absScaled / scale;
+            if (fracStr.length === 0) return `${outSign}${outInt}`;
+            const outFrac = (absScaled % scale).toString().padStart(fracStr.length, "0");
+            return `${outSign}${outInt}.${outFrac}`;
+        } catch (_e) {
+            return null;
+        }
     }
 
     _fmtVal(v, stepHint = null) {
@@ -431,7 +479,8 @@ class TDCChart {
             ctx.fillStyle = "#38bdf8";
             ctx.textAlign = "left";
             ctx.textBaseline = "bottom";
-            ctx.fillText(`Offset Y: ${yAxis.offset >= 0 ? "+" : ""}${yAxis.offset} ${this.yUnit}`, p.left, p.top - 5);
+            const offsetLabel = `${yAxis.offset >= 0 ? "+" : ""}${this._groupThousands(yAxis.offset)}`;
+            ctx.fillText(`Offset Y: ${offsetLabel} ${this.yUnit}`, p.left, p.top - 5);
         }
 
         const xAxis = this._buildAxisTicks(b.xMin, b.xMax, this.xScale, 8, false);

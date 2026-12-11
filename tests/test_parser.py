@@ -80,6 +80,8 @@ def test_compute_pair_differences_and_subtract_mean():
 
     res_centered = compute_pair_differences(samples_a, samples_b, subtract_mean=True)
     assert [p["plot_value_ns"] for p in res_centered["points"]] == [-2.0, 0.0, 2.0]
+    assert [p["display_diff_ns"] for p in res_centered["points"]] == ["-2", "0", "2"]
+    assert [p["diff_ns"] for p in res_centered["points"]] == ["10", "12", "14"]
 
 
 def test_compute_detrended_removes_1pps_ramp():
