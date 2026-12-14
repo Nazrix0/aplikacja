@@ -7,6 +7,7 @@ from core.parser import (
     DECIMAL_PREC,
     MAX_TS_CNT,
     compute_detrended,
+    compute_normalized_channel,
     compute_pair_differences,
     compute_timestamp_ns,
     decimal_to_plain_str,
@@ -137,3 +138,26 @@ def test_pair_differences_handles_490ms_constant_phase_offset():
     assert res["unmatched_a"] == 0
     assert res["unmatched_b"] == 0
     assert res["mean_ns"] == "490000000.25"
+
+
+def test_compute_normalized_channel_removes_seconds_keeps_drift_and_survives_drops():
+    # Sygnał 1 PPS z dryftem +10 ns/s oraz zgubionym impulsem w 3. sekundzie (przeskok 2s -> 4s)
+    samples = [
+        {"parsed_value": "5000000.0"},             # t=0s  -> norm = 0 ns
+        {"parsed_value": "1005000010.0"},          # t=1s  -> norm = +10 ns
+        {"parsed_value": "2005000020.0"},          # t=2s  -> norm = +20 ns
+        # brak t=3s (zgubiony impuls!)
+        {"parsed_value": "4005000040.0"},          # t=4s  -> norm = +40 ns (bez skoku o 1 s!)
+        {"parsed_value": "5005000050.5"},          # t=5s  -> norm = +50.5 ns
+    ]
+
+    res = compute_normalized_channel(samples, period_ns=1_000_000_000)
+    pts = res["points"]
+    st = res["stats"]
+
+    assert [p["normalized_float"] for p in pts] == [0.0, 10.0, 20.0, 40.0, 50.5]
+    assert [p["elapsed_periods"] for p in pts] == [0, 1, 2, 4, 5]
+    assert st["count"] == 5
+    assert st["dropped_pulses"] == 1
+    assert st["drift_total_ns"] == "50.5"
+    assert st["span_ns"] == "50.5"

@@ -129,10 +129,18 @@ def test_full_api_device_control_measurement_and_data_flow(app_ctx):
     assert r_stop.status_code == 200
     assert r_stop.get_json()["status"]["is_measuring"] is False
 
-    # Dane kanałów i różnic par A-B
+    # Dane kanałów (detrend oraz normalizacja bez 1 s z zachowaniem dryftu) i różnic par A-B
     r_ch1 = client.get(f"/api/data/channel/1?session_id={session_id}&detrend=1", headers=h2)
     assert r_ch1.status_code == 200
     assert r_ch1.get_json()["count"] > 0
+
+    r_norm = client.get(f"/api/data/channel/1?session_id={session_id}&normalize=1", headers=h2)
+    assert r_norm.status_code == 200
+    norm_json = r_norm.get_json()
+    assert norm_json["normalized"] is True
+    assert norm_json["count"] > 0
+    assert norm_json["stats"]["count"] == norm_json["count"]
+    assert "normalized_ns" in norm_json["data"][0]
 
     r_diff = client.get(f"/api/data/difference?input1=1&input2=2&session_id={session_id}&subtract_mean=1", headers=h2)
     assert r_diff.status_code == 200

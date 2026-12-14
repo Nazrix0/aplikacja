@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation, localcontext
+from decimal import Decimal, InvalidOperation, ROUND_HALF_EVEN, localcontext
 import re
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -228,13 +228,24 @@ def compute_pair_differences(
     samples_b: Sequence[Dict[str, Any]],
     subtract_mean: bool = False,
     max_diff_ns: Optional[Decimal] = None,
+    offset_ns: Optional[Decimal | str | float | int] = None,
 ) -> Dict[str, Any]:
     """
     Oblicza różnice (A - B) w nanosekundach dla dwóch kanałów w pełnej precyzji Decimal (35 cyfr),
     parując impulsy po czasie (odpornie na zgubione impulsy i przesunięcie startu).
+    Jeśli `subtract_mean=True`, odejmuje obliczoną średnią.
+    W przeciwnym razie, jeśli podano `offset_ns`, odejmuje stały ręczny offset bez uśredniania.
     """
     paired, pair_stats = pair_samples_by_time(samples_a, samples_b, max_diff_ns=max_diff_ns)
     pair_count = len(paired)
+
+    with localcontext() as ctx:
+        ctx.prec = DECIMAL_PREC
+        if offset_ns is None or str(offset_ns).strip() == "":
+            offset_dec = Decimal("0")
+        else:
+            offset_dec = _to_decimal(str(offset_ns).strip().replace(" ", "").replace(",", "."))
+
     if pair_count == 0:
         return {
             "points": [],
@@ -249,6 +260,7 @@ def compute_pair_differences(
             "min_ns": None,
             "max_ns": None,
             "subtract_mean": subtract_mean,
+            "offset_ns": decimal_to_plain_str(offset_dec),
         }
 
     with localcontext() as ctx:
@@ -281,7 +293,12 @@ def compute_pair_differences(
         points = []
         for item in entries:
             d = item["diff_ns"]
-            display_diff = (d - mean_dec) if subtract_mean else d
+            if subtract_mean:
+                display_diff = d - mean_dec
+            elif offset_dec != 0:
+                display_diff = d - offset_dec
+            else:
+                display_diff = d
             points.append(
                 {
                     "index": item["index"],
@@ -307,6 +324,7 @@ def compute_pair_differences(
             "min_ns": decimal_to_plain_str(min_dec),
             "max_ns": decimal_to_plain_str(max_dec),
             "subtract_mean": subtract_mean,
+            "offset_ns": decimal_to_plain_str(offset_dec),
         }
 
 
@@ -338,3 +356,92 @@ def compute_detrended(
             result.append(enriched)
 
         return result
+
+
+def compute_normalized_channel(
+    samples: Sequence[Dict[str, Any]],
+    period_ns: int | Decimal = 1_000_000_000,
+) -> Dict[str, Any]:
+    """
+    Normalizuje pojedynczy kanał (bez odejmowania innego kanału):
+    - usuwa wielokrotności okresu nominalnego (domyślnie 1 s = 1_000_000_000 ns),
+    - NIE usuwa dryftu zegara (pełny dryft zostaje zachowany),
+    - jest odporny na zgubione impulsy / przerwy USB (rozpoznaje skok o wielokrotność okresu),
+    - zeruje punkt startowy pierwszej próbki (0 ns), aby kanały można było porównywać na jednym wykresie.
+    """
+    if not samples:
+        return {
+            "points": [],
+            "stats": {
+                "count": 0,
+                "dropped_pulses": 0,
+                "drift_total_ns": None,
+                "span_ns": None,
+                "min_ns": None,
+                "max_ns": None,
+                "mean_ns": None,
+                "std_ns": None,
+            },
+        }
+
+    with localcontext() as ctx:
+        ctx.prec = DECIMAL_PREC
+        period = _to_decimal(period_ns)
+        if period <= 0:
+            period = Decimal("1000000000")
+
+        base = _to_decimal(samples[0]["parsed_value"])
+        prev_val = base
+        cum_periods = Decimal("0")
+        dropped_pulses = 0
+
+        norm_values: List[Decimal] = []
+        points: List[Dict[str, Any]] = []
+
+        for idx, sample in enumerate(samples):
+            val = _to_decimal(sample["parsed_value"])
+            if idx > 0:
+                delta = val - prev_val
+                step_p = (delta / period).to_integral_value(rounding=ROUND_HALF_EVEN)
+                if step_p > 1:
+                    dropped_pulses += int(step_p) - 1
+                cum_periods += step_p
+                prev_val = val
+
+            norm_val = (val - base) - (cum_periods * period)
+            norm_values.append(norm_val)
+            enriched = dict(sample)
+            enriched["index"] = idx + 1
+            enriched["elapsed_periods"] = int(cum_periods)
+            enriched["value_float"] = float(val)
+            enriched["normalized_ns"] = decimal_to_plain_str(norm_val)
+            enriched["normalized_float"] = float(norm_val)
+            points.append(enriched)
+
+        n = len(norm_values)
+        mean_dec = sum(norm_values, Decimal("0")) / Decimal(n)
+        min_dec = min(norm_values)
+        max_dec = max(norm_values)
+        span_dec = max_dec - min_dec
+        drift_total = norm_values[-1] - norm_values[0]
+
+        if n > 1:
+            variance = sum(((v - mean_dec) ** 2 for v in norm_values), Decimal("0")) / Decimal(n)
+            std_dec = variance.sqrt() if variance > 0 else Decimal("0")
+        else:
+            std_dec = Decimal("0")
+
+        return {
+            "points": points,
+            "stats": {
+                "count": n,
+                "dropped_pulses": dropped_pulses,
+                "drift_total_ns": decimal_to_plain_str(drift_total),
+                "span_ns": decimal_to_plain_str(span_dec),
+                "min_ns": decimal_to_plain_str(min_dec),
+                "max_ns": decimal_to_plain_str(max_dec),
+                "mean_ns": decimal_to_plain_str(mean_dec),
+                "std_ns": round(float(std_dec), 6),
+                "std_ns_exact": decimal_to_plain_str(std_dec),
+            },
+        }

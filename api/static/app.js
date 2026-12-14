@@ -12,12 +12,12 @@ const viewState = {
     selectedArchiveId: null,
     main: {
         chartMode: "diff",
-        pairs: [{ id: 1, a: 1, b: 2, subtractMean: false }],
+        pairs: [{ id: 1, a: 1, b: 2, subtractMean: false, offsetNs: "" }],
         nextPairId: 2,
     },
     archive: {
         chartMode: "diff",
-        pairs: [{ id: 1, a: 1, b: 2, subtractMean: false }],
+        pairs: [{ id: 1, a: 1, b: 2, subtractMean: false, offsetNs: "" }],
         nextPairId: 2,
     },
 };
@@ -530,13 +530,15 @@ async function sendRawCommand() {
 
 function setChartMode(ctx, mode) {
     viewState[ctx].chartMode = mode;
-    ["diff", "channel", "tie", "mtie", "tdev"].forEach((m) => {
+    ["diff", "channel", "norm", "tie", "mtie", "tdev"].forEach((m) => {
         const btn = document.getElementById(`${ctx}-tab-${m}`);
         if (btn) btn.classList.toggle("active", m === mode);
     });
     const isStab = ["tie", "mtie", "tdev"].includes(mode);
     document.getElementById(`${ctx}-ctrl-diff`).style.display = mode === "diff" ? "flex" : "none";
     document.getElementById(`${ctx}-ctrl-channel`).style.display = mode === "channel" ? "flex" : "none";
+    const normCtrl = document.getElementById(`${ctx}-ctrl-norm`);
+    if (normCtrl) normCtrl.style.display = mode === "norm" ? "flex" : "none";
     document.getElementById(`${ctx}-ctrl-stability`).style.display = isStab ? "flex" : "none";
     document.getElementById(`${ctx}-btn-csv-stability`).style.display = isStab ? "inline-flex" : "none";
 
@@ -579,6 +581,12 @@ function renderPairsEditor(ctx) {
                 <input type="checkbox" ${pair.subtractMean ? "checked" : ""} onchange="updatePair('${ctx}', ${pair.id}, 'subtractMean', this.checked)">
                 Wyzeruj średnią
             </label>
+            <label style="display:inline-flex;align-items:center;gap:4px;color:var(--muted);" title="Ręczny stały offset odejmowany od (A − B) bez uśredniania, np. 2502158">
+                Offset [ns]:
+                <input type="text" value="${escapeHtml(pair.offsetNs || "")}" placeholder="0"
+                       style="width:104px;padding:3px 6px;"
+                       onchange="updatePairOffset('${ctx}', ${pair.id}, this.value)">
+            </label>
             ${pairs.length > 1 ? `<button class="sm danger" onclick="removePair('${ctx}', ${pair.id})">×</button>` : ""}
         `;
         container.appendChild(el);
@@ -592,6 +600,7 @@ function addPair(ctx) {
         a: channels[0],
         b: channels[1] || channels[0],
         subtractMean: false,
+        offsetNs: "",
     });
     renderPairsEditor(ctx);
 }
@@ -604,7 +613,25 @@ function removePair(ctx, id) {
 
 function updatePair(ctx, id, key, val) {
     const pair = viewState[ctx].pairs.find((p) => p.id === id);
-    if (pair) pair[key] = val;
+    if (pair) {
+        pair[key] = val;
+        if (key === "subtractMean" && val) {
+            pair.offsetNs = "";
+            renderPairsEditor(ctx);
+        }
+    }
+    plotView(ctx, true);
+}
+
+function updatePairOffset(ctx, id, rawVal) {
+    const pair = viewState[ctx].pairs.find((p) => p.id === id);
+    if (!pair) return;
+    const cleaned = String(rawVal || "").trim().replace(/\s+/g, "").replace(",", ".");
+    pair.offsetNs = cleaned;
+    if (cleaned !== "" && Number(cleaned) !== 0) {
+        pair.subtractMean = false;
+        renderPairsEditor(ctx);
+    }
     plotView(ctx, true);
 }
 
@@ -666,19 +693,37 @@ async function plotView(ctx, resetZoom = false) {
     try {
         if (mode === "diff") {
             const series = [];
+            const topOffsetNotes = [];
             for (let i = 0; i < viewState[ctx].pairs.length; i++) {
                 const p = viewState[ctx].pairs[i];
-                const url = `/api/data/difference?input1=${p.a}&input2=${p.b}&session_id=${encodeURIComponent(sessionId)}&limit=${limit}&subtract_mean=${p.subtractMean ? 1 : 0}${windowQs}`;
+                const rawOff = (!p.subtractMean && p.offsetNs) ? String(p.offsetNs).trim() : "";
+                const offQs = rawOff ? `&offset_ns=${encodeURIComponent(rawOff)}` : "";
+                const url = `/api/data/difference?input1=${p.a}&input2=${p.b}&session_id=${encodeURIComponent(sessionId)}&limit=${limit}&subtract_mean=${p.subtractMean ? 1 : 0}${offQs}${windowQs}`;
                 const data = await apiFetch(url);
                 const color = PALETTE[i % PALETTE.length];
-                const label = `CH${p.a} − CH${p.b}` + (p.subtractMean ? " (bez średniej)" : "");
+                const appliedOffset = (!p.subtractMean && data.offset_ns && data.offset_ns !== "0") ? data.offset_ns : null;
+                const isShifted = !!(p.subtractMean || appliedOffset);
+                const label = `CH${p.a} − CH${p.b}`
+                    + (p.subtractMean ? " (bez średniej)" : (appliedOffset ? ` (offset −${appliedOffset} ns)` : ""));
+                const meanLine = p.subtractMean
+                    ? 0
+                    : (appliedOffset && data.mean_float !== null ? data.mean_float - Number(appliedOffset) : data.mean_float);
+                if (data.count > 0) {
+                    if (appliedOffset) {
+                        const offFmt = formatReadableNs(appliedOffset);
+                        topOffsetNotes.push(`Offset ręczny CH${p.a}−CH${p.b}: ${offFmt.human} (${offFmt.exactNs})`);
+                    } else if (p.subtractMean && data.mean_ns) {
+                        const meanFmtTop = formatReadableNs(data.mean_ns);
+                        topOffsetNotes.push(`Odjęta średnia CH${p.a}−CH${p.b}: ${meanFmtTop.human} (${meanFmtTop.exactNs})`);
+                    }
+                }
                 series.push({
                     id: `pair-${p.id}`,
                     name: label,
                     color,
-                    mean: p.subtractMean ? 0 : data.mean_float,
+                    mean: meanLine,
                     points: (data.points || []).map((pt) => {
-                        const shownStr = p.subtractMean && pt.display_diff_ns !== undefined
+                        const shownStr = isShifted && pt.display_diff_ns !== undefined
                             ? pt.display_diff_ns
                             : pt.diff_ns;
                         return {
@@ -687,7 +732,7 @@ async function plotView(ctx, resetZoom = false) {
                             meta: {
                                 xTitle: "Próbka",
                                 exact: formatDecimalString(shownStr, 6),
-                                fullExact: p.subtractMean ? formatDecimalString(pt.diff_ns, 6) : null,
+                                fullExact: isShifted ? formatDecimalString(pt.diff_ns, 6) : null,
                                 timestamp: pt.timestamp,
                             },
                         };
@@ -696,6 +741,7 @@ async function plotView(ctx, resetZoom = false) {
                 if (data.count > 0) {
                     const skipped = (data.unmatched_a || 0) + (data.unmatched_b || 0);
                     const skipNote = skipped > 0 ? ` | <span style="color:#fde68a">Niesparowane: ${skipped}</span>` : "";
+                    const offNote = appliedOffset ? ` | Offset ręczny: <strong>${groupThousands(appliedOffset)} ns</strong>` : "";
                     const meanFmt = formatReadableNs(data.mean_ns);
                     const stdFmt = formatReadableNs(data.std_ns);
                     const chip = document.createElement("div");
@@ -703,7 +749,7 @@ async function plotView(ctx, resetZoom = false) {
                     chip.innerHTML = `<span style="color:${color};font-weight:700;">CH${p.a}−CH${p.b}</span>: `
                         + `Próbek: <strong>${data.count}</strong> | `
                         + `Średnia: <strong>${meanFmt.human}</strong> | `
-                        + `Rozrzut (Std): <strong>${stdFmt.human}</strong>${skipNote}`
+                        + `Rozrzut (Std): <strong>${stdFmt.human}</strong>${offNote}${skipNote}`
                         + `<span class="sub-ns">Dokładna średnia: ${meanFmt.exactNs}</span>`;
                     statsBar.appendChild(chip);
                 }
@@ -715,6 +761,7 @@ async function plotView(ctx, resetZoom = false) {
                 yUnit: "ns",
                 xScale: "linear",
                 yScale: useLog ? "log" : "linear",
+                yOffsetLabel: topOffsetNotes.join("  |  "),
                 emptyMessage: useLog
                     ? "Brak dodatnich wartości do wyświetlenia w skali logarytmicznej (odznacz skalę log)."
                     : "Brak danych pomiarowych do wyświetlenia.",
@@ -761,6 +808,69 @@ async function plotView(ctx, resetZoom = false) {
             }
             chart.setData(series, {
                 yLabel: (detrend ? "Odchylenie po detrendingu [ns]" : "Znacznik czasu [ns]") + (useLog ? " (log)" : ""),
+                xLabel: "Numer próbki",
+                xUnit: "",
+                yUnit: "ns",
+                xScale: "linear",
+                yScale: useLog ? "log" : "linear",
+                emptyMessage: useLog
+                    ? "Brak dodatnich wartości do wyświetlenia w skali logarytmicznej (odznacz skalę log)."
+                    : "Brak danych pomiarowych do wyświetlenia.",
+                resetZoom,
+            });
+            return;
+        }
+
+        if (mode === "norm") {
+            const periodInp = document.getElementById(`${ctx}-norm-period`);
+            const periodSec = Math.max(1e-6, Number((periodInp && periodInp.value) || 1));
+            const periodNs = Math.round(periodSec * 1e9);
+            let channels = viewState.status ? viewState.status.active_channels : [1, 2];
+            if (ctx === "archive") {
+                const sObj = viewState.archiveSessions.find((s) => s.id === viewState.selectedArchiveId);
+                if (sObj && sObj.active_channels && sObj.active_channels.length) {
+                    channels = sObj.active_channels;
+                }
+            }
+            const series = [];
+            for (let i = 0; i < channels.length; i++) {
+                const ch = channels[i];
+                const url = `/api/data/channel/${ch}?session_id=${encodeURIComponent(sessionId)}&limit=${limit}&normalize=1&period_ns=${periodNs}${windowQs}`;
+                const data = await apiFetch(url);
+                const color = PALETTE[i % PALETTE.length];
+                series.push({
+                    id: `norm-ch-${ch}`,
+                    name: `CH${ch} (bez ${periodSec} s)`,
+                    color,
+                    points: (data.data || []).map((pt, idx) => ({
+                        x: pt.index || idx + 1,
+                        y: pt.normalized_float,
+                        meta: {
+                            xTitle: "Próbka",
+                            exact: formatDecimalString(pt.normalized_ns, 6),
+                            timestamp: pt.timestamp,
+                        },
+                    })),
+                });
+                if (data.count > 0 && data.stats) {
+                    const st = data.stats;
+                    const driftFmt = formatReadableNs(st.drift_total_ns);
+                    const spanFmt = formatReadableNs(st.span_ns);
+                    const dropNote = st.dropped_pulses > 0
+                        ? ` | <span style="color:#fde68a">Pominięte impulsy: ${st.dropped_pulses}</span>`
+                        : "";
+                    const chip = document.createElement("div");
+                    chip.className = "stat-chip";
+                    chip.innerHTML = `<span style="color:${color};font-weight:700;">CH${ch}</span>: `
+                        + `Próbek: <strong>${data.count}</strong> | `
+                        + `Dryft: <strong>${driftFmt.human}</strong> | `
+                        + `Rozpiętość: <strong>${spanFmt.human}</strong>${dropNote}`
+                        + `<span class="sub-ns">Dryft dokładnie: ${driftFmt.exactNs}</span>`;
+                    statsBar.appendChild(chip);
+                }
+            }
+            chart.setData(series, {
+                yLabel: `Kanały znormalizowane (bez ${periodSec} s) [ns]` + (useLog ? " (log)" : ""),
                 xLabel: "Numer próbki",
                 xUnit: "",
                 yUnit: "ns",
@@ -1090,8 +1200,15 @@ async function openArchiveSession(sessionId) {
         const avail = viewState.status ? viewState.status.available_channels : [1, 2, 3, 4, 5, 6];
         populateStabilityChannelSelects("archive", avail, s.active_channels);
         if (s.active_channels && s.active_channels.length >= 2) {
-            viewState.archive.pairs = [{ id: 1, a: s.active_channels[0], b: s.active_channels[1], subtractMean: false }];
+            viewState.archive.pairs = [
+                { id: 1, a: s.active_channels[0], b: s.active_channels[1], subtractMean: false, offsetNs: "" },
+            ];
             renderPairsEditor("archive");
+        } else if (s.active_channels && s.active_channels.length === 1 && viewState.archive.chartMode === "diff") {
+            setChartMode("archive", "norm");
+            charts.archive.resize();
+            card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+            return;
         }
 
         charts.archive.resize();
@@ -1099,6 +1216,56 @@ async function openArchiveSession(sessionId) {
         card.scrollIntoView({ behavior: "smooth", block: "nearest" });
     } catch (err) {
         showToast(err.message, "error");
+    }
+}
+
+async function importMeasurementFiles() {
+    const fileInput = document.getElementById("import-files");
+    const nameInput = document.getElementById("import-name");
+    const chSelect = document.getElementById("import-default-ch");
+    const btn = document.getElementById("btn-import-data");
+
+    if (!fileInput || !fileInput.files || fileInput.files.length === 0) {
+        showToast("Wybierz co najmniej jeden plik (CSV lub TXT) do zaimportowania.", "error");
+        return;
+    }
+
+    const formData = new FormData();
+    for (const file of fileInput.files) {
+        formData.append("files", file);
+    }
+    if (nameInput && nameInput.value.trim()) {
+        formData.append("name", nameInput.value.trim());
+    }
+    if (chSelect) {
+        formData.append("default_channel", chSelect.value || "1");
+    }
+
+    if (btn) btn.disabled = true;
+    try {
+        const resp = await fetch("/api/sessions/import", {
+            method: "POST",
+            body: formData,
+        });
+        if (resp.status === 401) {
+            window.location.href = "/login";
+            return;
+        }
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+            throw new Error(data.error || `Błąd importu (HTTP ${resp.status})`);
+        }
+        showToast(data.message || "Zaimportowano dane.", "success");
+        fileInput.value = "";
+        if (nameInput) nameInput.value = "";
+        await loadArchiveSessions();
+        if (data.session && data.session.id) {
+            await openArchiveSession(data.session.id);
+        }
+    } catch (err) {
+        showToast(err.message, "error");
+    } finally {
+        if (btn) btn.disabled = false;
     }
 }
 

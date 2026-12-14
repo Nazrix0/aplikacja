@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from typing import Optional, Tuple
 
-from flask import Blueprint, Response, current_app, jsonify, request, send_file
+from flask import Blueprint, Response, current_app, g, jsonify, request, send_file
 
 from core.auth import api_login_required
+from core.importer import parse_uploaded_files
 from core.metrics import compute_stability_bundle, export_stability_csv
-from core.parser import compute_detrended, compute_pair_differences
+from core.parser import compute_detrended, compute_normalized_channel, compute_pair_differences
 from users import list_usernames
 
 data_bp = Blueprint("data", __name__, url_prefix="/api")
@@ -80,6 +82,56 @@ def list_sessions():
     return jsonify({"sessions": sessions}), 200
 
 
+@data_bp.post("/sessions/import")
+@api_login_required
+def import_session():
+    """Importuje dane z plików CSV, TXT (przeliczone ns) lub TXT (surowe HEX) jako nową sesję do pełnej analizy."""
+    uploaded = [f for f in request.files.getlist("files") if f and f.filename]
+    if not uploaded and "file" in request.files and request.files["file"].filename:
+        uploaded = [request.files["file"]]
+    if not uploaded:
+        return jsonify({"error": "Wybierz co najmniej jeden plik (CSV lub TXT) do importu."}), 400
+
+    session_name = (request.form.get("name") or "").strip()
+    try:
+        default_channel = int(request.form.get("default_channel", "1"))
+    except ValueError:
+        default_channel = 1
+    default_channel = max(1, min(6, default_channel))
+
+    files_payload = [(f.filename, f.read()) for f in uploaded]
+    try:
+        parsed = parse_uploaded_files(files_payload, default_channel=default_channel)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    if not session_name:
+        base_name = uploaded[0].filename.rsplit(".", 1)[0]
+        session_name = f"import_{base_name}"
+
+    user = g.user
+    session_info = _storage().import_session_rows(
+        username=user["username"],
+        folder=user.get("folder", user["username"]),
+        session_name=session_name,
+        records=parsed["records"],
+        active_channels=parsed["channels"],
+        source_info={"files": parsed["files"]},
+    )
+    return (
+        jsonify(
+            {
+                "message": f"Zaimportowano {parsed['total_count']} próbek ({len(parsed['channels'])} kanał(y)).",
+                "session": session_info,
+                "imported_count": parsed["total_count"],
+                "channels": parsed["channels"],
+                "files": parsed["files"],
+            }
+        ),
+        201,
+    )
+
+
 @data_bp.get("/sessions/<int:session_id>")
 @api_login_required
 def get_session(session_id: int):
@@ -145,6 +197,7 @@ def get_channel_data(channel: int):
     limit = int(request.args.get("limit", 500))
     start_time, end_time = _resolve_time_window()
     detrend = request.args.get("detrend", "0").lower() in ("1", "true", "yes")
+    normalize = request.args.get("normalize", "0").lower() in ("1", "true", "yes")
     period_ns = int(
         request.args.get(
             "period_ns",
@@ -153,7 +206,18 @@ def get_channel_data(channel: int):
     )
 
     if session_id is None:
-        return jsonify({"channel": channel, "session_id": None, "unit": "ns", "count": 0, "data": []}), 200
+        return jsonify(
+            {
+                "channel": channel,
+                "session_id": None,
+                "unit": "ns",
+                "detrend": detrend,
+                "normalized": normalize,
+                "count": 0,
+                "data": [],
+                "stats": None,
+            }
+        ), 200
 
     samples = _storage().get_channel_measurements(
         channel=channel,
@@ -163,7 +227,12 @@ def get_channel_data(channel: int):
         end_time=end_time,
         latest=True,
     )
-    if detrend and samples:
+    stats = None
+    if normalize and samples:
+        norm_res = compute_normalized_channel(samples, period_ns=period_ns)
+        samples = norm_res["points"]
+        stats = norm_res["stats"]
+    elif detrend and samples:
         samples = compute_detrended(samples, period_ns=period_ns)
 
     return jsonify(
@@ -172,7 +241,10 @@ def get_channel_data(channel: int):
             "session_id": session_id,
             "unit": "ns",
             "detrend": detrend,
+            "normalized": normalize,
+            "period_ns": period_ns,
             "count": len(samples),
+            "stats": stats,
             "data": samples,
         }
     ), 200
@@ -191,6 +263,13 @@ def get_pair_difference():
     limit = int(request.args.get("limit", 500))
     start_time, end_time = _resolve_time_window()
     subtract_mean = request.args.get("subtract_mean", "0").lower() in ("1", "true", "yes")
+    offset_raw = (request.args.get("offset_ns") or "").strip().replace(" ", "").replace(",", ".")
+    offset_dec = Decimal("0")
+    if offset_raw:
+        try:
+            offset_dec = Decimal(offset_raw)
+        except InvalidOperation:
+            return jsonify({"error": f"Nieprawidłowa wartość offset_ns: '{offset_raw}'."}), 400
 
     if session_id is None:
         return jsonify(
@@ -207,6 +286,7 @@ def get_pair_difference():
                 "min_ns": None,
                 "max_ns": None,
                 "subtract_mean": subtract_mean,
+                "offset_ns": str(offset_dec),
             }
         ), 200
 
@@ -217,7 +297,12 @@ def get_pair_difference():
         channel=ch2, session_id=session_id, limit=limit, start_time=start_time, end_time=end_time
     )
 
-    result = compute_pair_differences(samples_a, samples_b, subtract_mean=subtract_mean)
+    result = compute_pair_differences(
+        samples_a,
+        samples_b,
+        subtract_mean=subtract_mean,
+        offset_ns=offset_dec,
+    )
     result.update({"input1": ch1, "input2": ch2, "session_id": session_id, "unit": "ns"})
     return jsonify(result), 200
 

@@ -170,6 +170,74 @@ class MeasurementStorage:
 
         return self.get_session(session_id)
 
+    def import_session_rows(
+        self,
+        username: str,
+        folder: str,
+        session_name: str,
+        records: List[Dict[str, Any]],
+        active_channels: List[int],
+        source_info: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Tworzy nową zaimportowaną sesję pomiarową i zapisuje wszystkie próbki w jednej transakcji SQLite."""
+        now_iso = utc_now_iso()
+        user_dir = self.get_user_folder(folder or username)
+        clean_name = (session_name or f"import_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}").strip()
+        channels = sorted({int(ch) for ch in active_channels if 1 <= int(ch) <= 6}) or [1]
+
+        rows = [
+            (
+                r.get("timestamp") or now_iso,
+                int(r["channel"]),
+                int(r.get("event_cnt", 0)),
+                int(r.get("ts_cnt", 0)),
+                int(r.get("ts_fine", 0)),
+                int(r.get("overflow_count", 0)),
+                str(r.get("raw_data", "")),
+                str(r["parsed_value"]),
+            )
+            for r in records
+        ]
+
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    cur = conn.execute(
+                        """
+                        INSERT INTO sessions (
+                            name, username, folder, started_at, stopped_at, status,
+                            sample_limit, duration_limit_s, active_channels,
+                            config_snapshot, sample_count, error_message, error_log
+                        ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, NULL, '[]')
+                        """,
+                        (
+                            clean_name,
+                            username,
+                            os.path.basename(user_dir),
+                            now_iso,
+                            now_iso,
+                            "imported",
+                            json.dumps(channels),
+                            json.dumps({"import": source_info or {}}, ensure_ascii=False),
+                            len(rows),
+                        ),
+                    )
+                    session_id = int(cur.lastrowid)
+                    conn.executemany(
+                        """
+                        INSERT INTO measurements (
+                            session_id, timestamp, channel, event_cnt,
+                            ts_cnt, ts_fine, overflow_count, raw_data, parsed_value
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        [(session_id, *row) for row in rows],
+                    )
+            finally:
+                conn.close()
+
+        return self.get_session(session_id)
+
     def _open_session_txt_files(
         self,
         session_id: int,

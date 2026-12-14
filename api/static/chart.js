@@ -17,6 +17,7 @@ class TDCChart {
         this.yUnit = "ns";
         this.xScale = "linear"; // 'linear' | 'log'
         this.yScale = "linear"; // 'linear' | 'log'
+        this.yOffsetLabel = "";
         this.emptyMessage = "Brak danych pomiarowych do wyświetlenia.";
 
         this.zoom = null; // w przestrzeni przetransformowanej (linear lub log10)
@@ -161,6 +162,7 @@ class TDCChart {
         if (options.yUnit !== undefined) this.yUnit = options.yUnit;
         this.xScale = options.xScale || "linear";
         this.yScale = options.yScale || "linear";
+        this.yOffsetLabel = options.yOffsetLabel || "";
         this.emptyMessage = options.emptyMessage || "Brak danych pomiarowych do wyświetlenia.";
         if (options.resetZoom) this.zoom = null;
         this.resize();
@@ -309,8 +311,8 @@ class TDCChart {
             const xDesc = this.xUnit
                 ? `${this._fmtVal(best.pt.x)} ${this.xUnit}`
                 : `#${best.pt.x}`;
-            const yAxis = this._buildAxisTicks(b.yMin, b.yMax, this.yScale, 6, true);
-            const yRawText = meta.exact ? `${meta.exact} ${this.yUnit}` : `${this._fmtVal(best.pt.y)} ${this.yUnit}`;
+            const yAxis = this._buildAxisTicks(b.yMin, b.yMax, this.yScale, 6, true, true);
+            const axisUnitInfo = { unit: yAxis.displayUnit || this.yUnit, factor: yAxis.unitFactor || 1 };
             const lines = [
                 `<strong style="color:${best.series.color}">${best.series.name}</strong>`,
                 `${meta.xTitle || "X"}: <strong>${xDesc}</strong>`,
@@ -319,19 +321,25 @@ class TDCChart {
                 const axisRelStr = meta.exact
                     ? this._subtractIntFromDecimalStr(meta.exact, yAxis.offset)
                     : null;
-                const relNum = best.pt.y - yAxis.offset;
-                const axisValText = axisRelStr !== null
-                    ? `${axisRelStr} ${this.yUnit}`
-                    : `${relNum >= 0 ? "+" : ""}${this._fmtVal(relNum)} ${this.yUnit}`;
-                lines.push(`Wartość (oś Y): <strong>${axisValText}</strong>`);
-                lines.push(`<span style="color:#94a3b8">Pełna: ${this._groupThousands(meta.exact || this._fmtVal(best.pt.y))} ${this.yUnit}</span>`);
+                const relNum = axisRelStr !== null ? Number(axisRelStr) : (best.pt.y - yAxis.offset);
+                const axisValText = this.yUnit === "ns"
+                    ? this._formatInUnit(relNum, axisUnitInfo, true)
+                    : (axisRelStr !== null ? `${axisRelStr} ${this.yUnit}` : `${relNum >= 0 ? "+" : ""}${this._fmtVal(relNum)} ${this.yUnit}`);
+                lines.push(`Wartość: <strong>${axisValText}</strong>`);
             } else if (meta.fullExact) {
-                const signedVal = meta.exact && !meta.exact.startsWith("-") && !meta.exact.startsWith("+")
-                    ? `+${meta.exact}`
-                    : (meta.exact || this._fmtVal(best.pt.y));
-                lines.push(`Wartość (oś Y): <strong>${signedVal} ${this.yUnit}</strong>`);
-                lines.push(`<span style="color:#94a3b8">Pełna (A−B): ${this._groupThousands(meta.fullExact)} ${this.yUnit}</span>`);
+                const valNum = Number(String(meta.exact || best.pt.y).replace(/\s+/g, ""));
+                const axisValText = (this.yUnit === "ns" && Number.isFinite(valNum))
+                    ? this._formatInUnit(valNum, axisUnitInfo, true)
+                    : `${meta.exact || this._fmtVal(best.pt.y)} ${this.yUnit}`;
+                lines.push(`Wartość: <strong>${axisValText}</strong>`);
+            } else if (this.yUnit === "ns") {
+                const valNum = Number(String(meta.exact || best.pt.y).replace(/\s+/g, ""));
+                const primaryText = (this.yScale === "linear" && Number.isFinite(valNum))
+                    ? this._formatInUnit(valNum, axisUnitInfo, false)
+                    : (Number.isFinite(valNum) ? this._formatNsAuto(valNum, false) : `${meta.exact || this._fmtVal(best.pt.y)} ns`);
+                lines.push(`Wartość: <strong>${primaryText}</strong>`);
             } else {
+                const yRawText = meta.exact ? `${meta.exact} ${this.yUnit}` : `${this._fmtVal(best.pt.y)} ${this.yUnit}`;
                 lines.push(`Wartość: <strong>${yRawText}</strong>`);
             }
             if (meta.timestamp) lines.push(`Czas: ${new Date(meta.timestamp).toLocaleTimeString()}`);
@@ -348,6 +356,34 @@ class TDCChart {
             this.tooltip.style.display = "none";
         }
         this.render();
+    }
+
+    _pickTimeUnit(magnitudeNs) {
+        const abs = Math.abs(magnitudeNs);
+        if (!Number.isFinite(abs) || abs === 0) return { unit: "ns", factor: 1 };
+        if (abs < 1) return { unit: "ps", factor: 1e-3 };
+        if (abs < 1e3) return { unit: "ns", factor: 1 };
+        if (abs < 1e6) return { unit: "µs", factor: 1e3 };
+        if (abs < 1e9) return { unit: "ms", factor: 1e6 };
+        return { unit: "s", factor: 1e9 };
+    }
+
+    _formatInUnit(valNs, unitInfo, signed = false) {
+        if (!Number.isFinite(valNs)) return "-";
+        const scaled = valNs / unitInfo.factor;
+        const decimals = (unitInfo.unit === "ms" || unitInfo.unit === "s") ? 6
+            : (unitInfo.unit === "µs" || unitInfo.unit === "ns") ? 4
+            : 3;
+        const fixed = scaled.toFixed(decimals).replace(/\.?0+$/, "");
+        const clean = (fixed === "-0" || fixed === "") ? "0" : fixed;
+        const prefix = signed && !clean.startsWith("-") && clean !== "0" ? "+" : "";
+        return `${prefix}${this._groupThousands(clean)} ${unitInfo.unit}`;
+    }
+
+    _formatNsAuto(valNs, signed = false) {
+        if (!Number.isFinite(valNs)) return "-";
+        const unitInfo = this._pickTimeUnit(valNs);
+        return this._formatInUnit(valNs, unitInfo, signed);
     }
 
     _groupThousands(valStr) {
@@ -393,25 +429,29 @@ class TDCChart {
         return v.toFixed(5);
     }
 
-    _buildAxisTicks(minT, maxT, scale, count, allowOffset = false) {
+    _buildAxisTicks(minT, maxT, scale, count, allowOffset = false, autoTimeUnit = false) {
         if (scale !== "log") {
             const span = Math.abs(maxT - minT);
             const maxAbs = Math.max(Math.abs(minT), Math.abs(maxT));
             let offset = 0;
-            // Gdy duże wartości (np. 995 567 413 ns) zmieniają się tylko o ułamek ns,
-            // pokazuj offset u góry osi Y zamiast identycznych etykiet 9.956e+8.
+            // Gdy duże wartości (np. 2 502 158 ns) zmieniają się tylko o ułamek ns,
+            // pokazuj offset u góry osi Y zamiast identycznych etykiet.
             if (allowOffset && maxAbs >= 1e5 && span > 0 && span < maxAbs * 1e-2) {
                 offset = Math.trunc(minT);
             }
-            const step = span / Math.max(1, count);
+            const relMax = Math.max(Math.abs(minT - offset), Math.abs(maxT - offset));
+            const unitInfo = (autoTimeUnit && this.yUnit === "ns")
+                ? this._pickTimeUnit(relMax > 0 ? relMax : span)
+                : { unit: this.yUnit || "", factor: 1 };
+            const stepScaled = (span / Math.max(1, count)) / unitInfo.factor;
             const ticks = [];
             for (let i = 0; i <= count; i++) {
                 const v = minT + (i / count) * (maxT - minT);
-                const rel = v - offset;
-                const prefix = offset !== 0 && rel >= 0 ? "+" : "";
-                ticks.push({ t: v, label: prefix + this._fmtVal(rel, step), major: true });
+                const relScaled = (v - offset) / unitInfo.factor;
+                const prefix = offset !== 0 && relScaled >= 0 ? "+" : "";
+                ticks.push({ t: v, label: prefix + this._fmtVal(relScaled, stepScaled), major: true });
             }
-            return { ticks, offset };
+            return { ticks, offset, displayUnit: unitInfo.unit, unitFactor: unitInfo.factor };
         }
         const minExp = Math.floor(minT);
         const maxExp = Math.ceil(maxT);
@@ -434,7 +474,7 @@ class TDCChart {
                 ticks.push({ t: tv, label: this._fmtVal(Math.pow(10, tv)), major: true });
             }
         }
-        return { ticks, offset: 0 };
+        return { ticks, offset: 0, displayUnit: this.yUnit || "", unitFactor: 1 };
     }
 
     render() {
@@ -458,7 +498,7 @@ class TDCChart {
         // Siatka i etykiety osi
         ctx.font = "11px ui-monospace, Consolas, monospace";
 
-        const yAxis = this._buildAxisTicks(b.yMin, b.yMax, this.yScale, 6, true);
+        const yAxis = this._buildAxisTicks(b.yMin, b.yMax, this.yScale, 6, true, true);
         for (const tk of yAxis.ticks) {
             const py = this._tyToPx(tk.t, b, p);
             ctx.strokeStyle = tk.major ? "#1e293b" : "#141d2e";
@@ -475,12 +515,23 @@ class TDCChart {
                 ctx.fillText(tk.label, p.left - 8, py);
             }
         }
+        const topOffsetParts = [];
+        if (this.yOffsetLabel) {
+            topOffsetParts.push(this.yOffsetLabel);
+        }
         if (yAxis.offset !== 0) {
+            const offsetExact = `${yAxis.offset >= 0 ? "+" : ""}${this._groupThousands(yAxis.offset)} ${this.yUnit}`;
+            const offsetHuman = this.yUnit === "ns" ? this._formatNsAuto(yAxis.offset, true) : "";
+            const offsetText = (offsetHuman && !offsetHuman.endsWith(" ns"))
+                ? `Offset Y: ${offsetHuman} (${offsetExact})`
+                : `Offset Y: ${offsetExact}`;
+            topOffsetParts.push(offsetText);
+        }
+        if (topOffsetParts.length > 0) {
             ctx.fillStyle = "#38bdf8";
             ctx.textAlign = "left";
             ctx.textBaseline = "bottom";
-            const offsetLabel = `${yAxis.offset >= 0 ? "+" : ""}${this._groupThousands(yAxis.offset)}`;
-            ctx.fillText(`Offset Y: ${offsetLabel} ${this.yUnit}`, p.left, p.top - 5);
+            ctx.fillText(topOffsetParts.join("  |  "), p.left, p.top - 5);
         }
 
         const xAxis = this._buildAxisTicks(b.xMin, b.xMax, this.xScale, 8, false);
@@ -510,10 +561,13 @@ class TDCChart {
         ctx.textAlign = "center";
         ctx.fillText(this.xLabel, p.left + p.w / 2, this.height - 15);
 
+        const renderedYLabel = (this.yUnit === "ns" && yAxis.displayUnit && yAxis.displayUnit !== "ns")
+            ? this.yLabel.replace("[ns]", `[${yAxis.displayUnit}]`)
+            : this.yLabel;
         ctx.save();
         ctx.translate(16, p.top + p.h / 2);
         ctx.rotate(-Math.PI / 2);
-        ctx.fillText(this.yLabel, 0, 0);
+        ctx.fillText(renderedYLabel, 0, 0);
         ctx.restore();
 
         // Obszar danych
