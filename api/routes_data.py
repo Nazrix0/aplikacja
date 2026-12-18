@@ -11,7 +11,12 @@ from flask import Blueprint, Response, current_app, g, jsonify, request, send_fi
 from core.auth import api_login_required
 from core.importer import parse_uploaded_files
 from core.metrics import compute_stability_bundle, export_stability_csv
-from core.parser import compute_detrended, compute_normalized_channel, compute_pair_differences
+from core.parser import (
+    compute_detrended,
+    compute_normalized_channel,
+    compute_pair_differences,
+    decimal_to_plain_str,
+)
 from users import list_usernames
 
 data_bp = Blueprint("data", __name__, url_prefix="/api")
@@ -198,12 +203,27 @@ def get_channel_data(channel: int):
     start_time, end_time = _resolve_time_window()
     detrend = request.args.get("detrend", "0").lower() in ("1", "true", "yes")
     normalize = request.args.get("normalize", "0").lower() in ("1", "true", "yes")
-    period_ns = int(
-        request.args.get(
-            "period_ns",
-            _controller().config_manager.get()["measurement"].get("detrend_period_ns", 1_000_000_000),
-        )
-    )
+    auto_slope = request.args.get("auto_slope", "0").lower() in ("1", "true", "yes")
+    default_period = _controller().config_manager.get()["measurement"].get("detrend_period_ns", 1_000_000_000)
+    period_sec_raw = (request.args.get("period_sec") or "").strip().replace(" ", "").replace(",", ".")
+    period_raw = (request.args.get("period_ns") or str(default_period)).strip().replace(" ", "").replace(",", ".")
+    try:
+        if period_sec_raw:
+            period_ns = Decimal(period_sec_raw) * Decimal("1000000000")
+        else:
+            period_ns = Decimal(period_raw)
+        if period_ns <= 0:
+            raise InvalidOperation
+    except InvalidOperation:
+        return jsonify({"error": f"Nieprawidłowy okres: '{period_sec_raw or period_raw}'."}), 400
+
+    rate_raw = (request.args.get("rate_offset_ns") or "").strip().replace(" ", "").replace(",", ".")
+    rate_offset_ns = Decimal("0")
+    if rate_raw:
+        try:
+            rate_offset_ns = Decimal(rate_raw)
+        except InvalidOperation:
+            return jsonify({"error": f"Nieprawidłowy parametr rate_offset_ns: '{rate_raw}'."}), 400
 
     if session_id is None:
         return jsonify(
@@ -229,7 +249,12 @@ def get_channel_data(channel: int):
     )
     stats = None
     if normalize and samples:
-        norm_res = compute_normalized_channel(samples, period_ns=period_ns)
+        norm_res = compute_normalized_channel(
+            samples,
+            period_ns=period_ns,
+            rate_offset_ns_per_period=rate_offset_ns,
+            auto_fit_rate=auto_slope,
+        )
         samples = norm_res["points"]
         stats = norm_res["stats"]
     elif detrend and samples:
@@ -242,7 +267,7 @@ def get_channel_data(channel: int):
             "unit": "ns",
             "detrend": detrend,
             "normalized": normalize,
-            "period_ns": period_ns,
+            "period_ns": decimal_to_plain_str(period_ns),
             "count": len(samples),
             "stats": stats,
             "data": samples,

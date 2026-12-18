@@ -155,9 +155,15 @@
 
                     <div id="main-ctrl-norm" class="ctrl-block" style="display:none;">
                         <span class="ctrl-block-label">Normalizacja</span>
-                        <label for="main-norm-period">Usuń okres [s]:</label>
-                        <input type="number" step="0.001" min="0.000001" id="main-norm-period" value="1" style="width:74px;" onchange="plotView('main', true)">
-                        <span style="font-size:0.78rem;color:var(--muted);">Dryft zachowany • bez odejmowania A−B</span>
+                        <label for="main-norm-period">Okres:</label>
+                        <input type="text" id="main-norm-period" value="1" style="width:62px;" title="Część w sekundach (np. 1)" onchange="plotView('main', true)">
+                        <span style="color:var(--muted);">s +</span>
+                        <input type="text" id="main-norm-rate" value="" placeholder="0" style="width:96px;" title="Ułamek w nanosekundach dodawany do okresu (np. 63.9796 oznacza 1,0000000639796 s — bez liczenia zer)" onchange="onNormRateChange('main')">
+                        <span style="color:var(--muted);">ns</span>
+                        <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;color:var(--text);margin-left:6px;" title="Automatycznie wylicza dokładną składową liniową [ns na okres] metodą najmniejszych kwadratów">
+                            <input type="checkbox" id="main-norm-auto" onchange="onNormAutoChange('main')">
+                            Auto-wylicz składową
+                        </label>
                     </div>
 
                     <div id="main-ctrl-stability" class="ctrl-block" style="display:none;">
@@ -429,9 +435,15 @@
 
                     <div id="archive-ctrl-norm" class="ctrl-block" style="display:none;">
                         <span class="ctrl-block-label">Normalizacja</span>
-                        <label for="archive-norm-period">Usuń okres [s]:</label>
-                        <input type="number" step="0.001" min="0.000001" id="archive-norm-period" value="1" style="width:74px;" onchange="plotView('archive', true)">
-                        <span style="font-size:0.78rem;color:var(--muted);">Dryft zachowany • bez odejmowania A−B</span>
+                        <label for="archive-norm-period">Okres:</label>
+                        <input type="text" id="archive-norm-period" value="1" style="width:62px;" title="Część w sekundach (np. 1)" onchange="plotView('archive', true)">
+                        <span style="color:var(--muted);">s +</span>
+                        <input type="text" id="archive-norm-rate" value="" placeholder="0" style="width:96px;" title="Ułamek w nanosekundach dodawany do okresu (np. 63.9796 oznacza 1,0000000639796 s — bez liczenia zer)" onchange="onNormRateChange('archive')">
+                        <span style="color:var(--muted);">ns</span>
+                        <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;color:var(--text);margin-left:6px;" title="Automatycznie wylicza dokładną składową liniową [ns na okres] metodą najmniejszych kwadratów">
+                            <input type="checkbox" id="archive-norm-auto" onchange="onNormAutoChange('archive')">
+                            Auto-wylicz składową
+                        </label>
                     </div>
 
                     <div id="archive-ctrl-stability" class="ctrl-block" style="display:none;">

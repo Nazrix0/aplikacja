@@ -562,6 +562,28 @@ function onTau0ModeChange(ctx) {
     plotView(ctx, true);
 }
 
+function onNormRateChange(ctx) {
+    const rateInp = document.getElementById(`${ctx}-norm-rate`);
+    const autoChk = document.getElementById(`${ctx}-norm-auto`);
+    if (rateInp) {
+        const clean = rateInp.value.trim().replace(/\s+/g, "").replace(",", ".");
+        rateInp.value = clean;
+        if (clean && Number(clean) !== 0 && autoChk) {
+            autoChk.checked = false;
+        }
+    }
+    plotView(ctx, true);
+}
+
+function onNormAutoChange(ctx) {
+    const rateInp = document.getElementById(`${ctx}-norm-rate`);
+    const autoChk = document.getElementById(`${ctx}-norm-auto`);
+    if (autoChk && autoChk.checked && rateInp) {
+        rateInp.value = "";
+    }
+    plotView(ctx, true);
+}
+
 function renderPairsEditor(ctx) {
     const channels = viewState.status ? viewState.status.available_channels : [1, 2, 3, 4, 5, 6];
     const container = document.getElementById(`${ctx}-pairs-list`);
@@ -823,8 +845,15 @@ async function plotView(ctx, resetZoom = false) {
 
         if (mode === "norm") {
             const periodInp = document.getElementById(`${ctx}-norm-period`);
-            const periodSec = Math.max(1e-6, Number((periodInp && periodInp.value) || 1));
-            const periodNs = Math.round(periodSec * 1e9);
+            const rateInp = document.getElementById(`${ctx}-norm-rate`);
+            const autoChk = document.getElementById(`${ctx}-norm-auto`);
+            const periodSecRaw = ((periodInp && periodInp.value) || "1").trim().replace(/\s+/g, "").replace(",", ".");
+            const periodSecStr = periodSecRaw || "1";
+            const autoSlope = !!(autoChk && autoChk.checked);
+            const rateRaw = (!autoSlope && rateInp) ? rateInp.value.trim().replace(/\s+/g, "").replace(",", ".") : "";
+            const rateQs = rateRaw ? `&rate_offset_ns=${encodeURIComponent(rateRaw)}` : "";
+            const autoQs = autoSlope ? "&auto_slope=1" : "";
+
             let channels = viewState.status ? viewState.status.active_channels : [1, 2];
             if (ctx === "archive") {
                 const sObj = viewState.archiveSessions.find((s) => s.id === viewState.selectedArchiveId);
@@ -833,14 +862,19 @@ async function plotView(ctx, resetZoom = false) {
                 }
             }
             const series = [];
+            const topSlopeNotes = [];
             for (let i = 0; i < channels.length; i++) {
                 const ch = channels[i];
-                const url = `/api/data/channel/${ch}?session_id=${encodeURIComponent(sessionId)}&limit=${limit}&normalize=1&period_ns=${periodNs}${windowQs}`;
+                const url = `/api/data/channel/${ch}?session_id=${encodeURIComponent(sessionId)}&limit=${limit}&normalize=1&period_sec=${encodeURIComponent(periodSecStr)}${rateQs}${autoQs}${windowQs}`;
                 const data = await apiFetch(url);
                 const color = PALETTE[i % PALETTE.length];
+                const st = data.stats;
+                const appliedRate = (st && st.applied_rate_ns_per_period && st.applied_rate_ns_per_period !== "0")
+                    ? st.applied_rate_ns_per_period
+                    : null;
                 series.push({
                     id: `norm-ch-${ch}`,
-                    name: `CH${ch} (bez ${periodSec} s)`,
+                    name: `CH${ch}` + (autoSlope ? " (auto-składowa)" : (appliedRate ? ` (−${formatDecimalString(appliedRate, 4)} ns/s)` : ` (bez ${periodSecStr} s)`)),
                     color,
                     points: (data.data || []).map((pt, idx) => ({
                         x: pt.index || idx + 1,
@@ -852,30 +886,38 @@ async function plotView(ctx, resetZoom = false) {
                         },
                     })),
                 });
-                if (data.count > 0 && data.stats) {
-                    const st = data.stats;
+                if (data.count > 0 && st) {
                     const driftFmt = formatReadableNs(st.drift_total_ns);
                     const spanFmt = formatReadableNs(st.span_ns);
                     const dropNote = st.dropped_pulses > 0
                         ? ` | <span style="color:#fde68a">Pominięte impulsy: ${st.dropped_pulses}</span>`
                         : "";
+                    let slopeHtml = "";
+                    if (appliedRate) {
+                        const rateFmt = formatDecimalString(appliedRate, 6);
+                        const ppmFmt = formatDecimalString(st.ppm_offset, 6);
+                        const effPerFmt = groupThousands(formatDecimalString(st.effective_period_ns, 6));
+                        slopeHtml = ` | Składowa: <strong>${rateFmt} ns/okres</strong> (${ppmFmt} ppm)`;
+                        topSlopeNotes.push(`CH${ch} składowa: ${rateFmt} ns/okres (${ppmFmt} ppm, okres: ${effPerFmt} ns)`);
+                    }
                     const chip = document.createElement("div");
                     chip.className = "stat-chip";
                     chip.innerHTML = `<span style="color:${color};font-weight:700;">CH${ch}</span>: `
                         + `Próbek: <strong>${data.count}</strong> | `
-                        + `Dryft: <strong>${driftFmt.human}</strong> | `
-                        + `Rozpiętość: <strong>${spanFmt.human}</strong>${dropNote}`
-                        + `<span class="sub-ns">Dryft dokładnie: ${driftFmt.exactNs}</span>`;
+                        + `Rozpiętość: <strong>${spanFmt.human}</strong> | `
+                        + `Dryft: <strong>${driftFmt.human}</strong>${slopeHtml}${dropNote}`
+                        + `<span class="sub-ns">${appliedRate ? `Okres efektywny: ${groupThousands(formatDecimalString(st.effective_period_ns, 6))} ns` : `Dryft dokładnie: ${driftFmt.exactNs}`}</span>`;
                     statsBar.appendChild(chip);
                 }
             }
             chart.setData(series, {
-                yLabel: `Kanały znormalizowane (bez ${periodSec} s) [ns]` + (useLog ? " (log)" : ""),
+                yLabel: `Kanały znormalizowane [ns]` + (useLog ? " (log)" : ""),
                 xLabel: "Numer próbki",
                 xUnit: "",
                 yUnit: "ns",
                 xScale: "linear",
                 yScale: useLog ? "log" : "linear",
+                yOffsetLabel: topSlopeNotes.join("  |  "),
                 emptyMessage: useLog
                     ? "Brak dodatnich wartości do wyświetlenia w skali logarytmicznej (odznacz skalę log)."
                     : "Brak danych pomiarowych do wyświetlenia.",

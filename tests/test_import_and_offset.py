@@ -114,10 +114,19 @@ def test_import_multifile_txt_and_run_full_analysis_with_manual_offset(tmp_path)
             == 400
         )
 
-        # Analiza znormalizowanego kanału i stabilności (TIE/MTIE/TDEV) na zaimportowanej sesji
-        r_norm = client.get(f"/api/data/channel/1?session_id={sid}&normalize=1", headers=headers)
+        # Analiza znormalizowanego kanału (w tym auto_slope i dokładne period_sec) oraz stabilności
+        r_norm = client.get(f"/api/data/channel/1?session_id={sid}&normalize=1&auto_slope=1", headers=headers)
         assert r_norm.status_code == 200
-        assert r_norm.get_json()["count"] == 5
+        norm_json = r_norm.get_json()
+        assert norm_json["count"] == 5
+        assert norm_json["stats"]["auto_fit_rate"] is True
+
+        r_sub_sec = client.get(
+            f"/api/data/channel/1?session_id={sid}&normalize=1&period_sec=1.000000063979",
+            headers=headers,
+        )
+        assert r_sub_sec.status_code == 200
+        assert r_sub_sec.get_json()["period_ns"] == "1000000063.979"
 
         r_stab = client.get(
             f"/api/data/stability?mode=pair&input1=1&input2=2&session_id={sid}",

@@ -161,3 +161,27 @@ def test_compute_normalized_channel_removes_seconds_keeps_drift_and_survives_dro
     assert st["dropped_pulses"] == 1
     assert st["drift_total_ns"] == "50.5"
     assert st["span_ns"] == "50.5"
+
+
+def test_compute_normalized_channel_sub_ns_period_and_auto_fit_rate():
+    # Sygnał 1 PPS z dokładnym dryftem zegara +63.9796 ns/s oraz zgubionym impulsem (t=2s -> t=4s)
+    slope = Decimal("63.9796")
+    times = [0, 1, 2, 4, 5, 6]
+    samples = [
+        {"parsed_value": str(Decimal("5000000") + Decimal(t) * (Decimal("1000000000") + slope))}
+        for t in times
+    ]
+
+    # 1. Auto-wyliczanie składowej metodą najmniejszych kwadratów (odporne na brak t=3s!)
+    res_auto = compute_normalized_channel(samples, period_ns="1000000000", auto_fit_rate=True)
+    assert Decimal(res_auto["stats"]["applied_rate_ns_per_period"]) == slope
+    assert Decimal(res_auto["stats"]["effective_period_ns"]) == Decimal("1000000063.9796")
+    assert all(abs(p["normalized_float"]) < 1e-9 for p in res_auto["points"])
+
+    # 2. Sub-nanosekundowy period_ns bezpośrednio bez zaokrąglania do int
+    res_sub = compute_normalized_channel(samples, period_ns="1000000063.9796")
+    assert all(abs(p["normalized_float"]) < 1e-9 for p in res_sub["points"])
+
+    # 3. Ręczna korekta rate_offset_ns_per_period
+    res_rate = compute_normalized_channel(samples, period_ns="1000000000", rate_offset_ns_per_period="63.9796")
+    assert all(abs(p["normalized_float"]) < 1e-9 for p in res_rate["points"])

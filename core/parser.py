@@ -360,14 +360,18 @@ def compute_detrended(
 
 def compute_normalized_channel(
     samples: Sequence[Dict[str, Any]],
-    period_ns: int | Decimal = 1_000_000_000,
+    period_ns: int | float | str | Decimal = 1_000_000_000,
+    rate_offset_ns_per_period: int | float | str | Decimal = 0,
+    auto_fit_rate: bool = False,
 ) -> Dict[str, Any]:
     """
     Normalizuje pojedynczy kanał (bez odejmowania innego kanału):
-    - usuwa wielokrotności okresu nominalnego (domyślnie 1 s = 1_000_000_000 ns),
-    - NIE usuwa dryftu zegara (pełny dryft zostaje zachowany),
+    - usuwa wielokrotności okresu nominalnego (domyślnie 1 s = 1_000_000_000 ns, z pełną precyzją Decimal),
     - jest odporny na zgubione impulsy / przerwy USB (rozpoznaje skok o wielokrotność okresu),
-    - zeruje punkt startowy pierwszej próbki (0 ns), aby kanały można było porównywać na jednym wykresie.
+    - domyślnie NIE usuwa dryftu zegara (`auto_fit_rate=False`, `rate_offset_ns_per_period=0`),
+    - opcjonalnie potrafi dokładnie wyliczyć liniową składową częstotliwościową (`auto_fit_rate=True`,
+      metodą najmniejszych kwadratów względem rzeczywistych sekund `elapsed_periods`) albo odjąć
+      ręczną korektę `rate_offset_ns_per_period` [ns na okres] bez uśredniania.
     """
     if not samples:
         return {
@@ -376,54 +380,95 @@ def compute_normalized_channel(
                 "count": 0,
                 "dropped_pulses": 0,
                 "drift_total_ns": None,
+                "raw_drift_total_ns": None,
                 "span_ns": None,
                 "min_ns": None,
                 "max_ns": None,
                 "mean_ns": None,
                 "std_ns": None,
+                "applied_rate_ns_per_period": "0",
+                "effective_period_ns": str(period_ns),
+                "ppm_offset": "0",
+                "auto_fit_rate": bool(auto_fit_rate),
             },
         }
 
     with localcontext() as ctx:
         ctx.prec = DECIMAL_PREC
-        period = _to_decimal(period_ns)
+        period = _to_decimal(str(period_ns).strip().replace(" ", "").replace(",", "."))
         if period <= 0:
             period = Decimal("1000000000")
 
+        if rate_offset_ns_per_period in (None, "", 0, "0"):
+            manual_rate = Decimal("0")
+        else:
+            manual_rate = _to_decimal(str(rate_offset_ns_per_period).strip().replace(" ", "").replace(",", "."))
+
         base = _to_decimal(samples[0]["parsed_value"])
         prev_val = base
-        cum_periods = Decimal("0")
+        cum_periods = 0
         dropped_pulses = 0
 
-        norm_values: List[Decimal] = []
-        points: List[Dict[str, Any]] = []
+        raw_norm_values: List[Decimal] = []
+        elapsed_list: List[int] = []
 
         for idx, sample in enumerate(samples):
             val = _to_decimal(sample["parsed_value"])
             if idx > 0:
                 delta = val - prev_val
-                step_p = (delta / period).to_integral_value(rounding=ROUND_HALF_EVEN)
+                step_p = int((delta / period).to_integral_value(rounding=ROUND_HALF_EVEN))
                 if step_p > 1:
-                    dropped_pulses += int(step_p) - 1
+                    dropped_pulses += step_p - 1
                 cum_periods += step_p
                 prev_val = val
 
-            norm_val = (val - base) - (cum_periods * period)
+            raw_norm = (val - base) - (Decimal(cum_periods) * period)
+            raw_norm_values.append(raw_norm)
+            elapsed_list.append(cum_periods)
+
+        n = len(raw_norm_values)
+        raw_drift_total = raw_norm_values[-1] - raw_norm_values[0]
+
+        applied_rate = Decimal("0")
+        intercept = Decimal("0")
+        if auto_fit_rate and n >= 2:
+            sum_x = Decimal(sum(elapsed_list))
+            sum_x2 = Decimal(sum(x * x for x in elapsed_list))
+            sum_y = sum(raw_norm_values, Decimal("0"))
+            sum_xy = sum((Decimal(x) * y for x, y in zip(elapsed_list, raw_norm_values)), Decimal("0"))
+            n_dec = Decimal(n)
+            denom = n_dec * sum_x2 - sum_x * sum_x
+            if denom != 0:
+                applied_rate = (n_dec * sum_xy - sum_x * sum_y) / denom
+                intercept = (sum_y - applied_rate * sum_x) / n_dec
+        elif manual_rate != 0:
+            applied_rate = manual_rate
+
+        norm_values: List[Decimal] = []
+        points: List[Dict[str, Any]] = []
+        for idx, (sample, raw_norm, x_per) in enumerate(zip(samples, raw_norm_values, elapsed_list)):
+            if auto_fit_rate and n >= 2:
+                norm_val = raw_norm - (intercept + applied_rate * Decimal(x_per))
+            elif applied_rate != 0:
+                norm_val = raw_norm - (applied_rate * Decimal(x_per))
+            else:
+                norm_val = raw_norm
             norm_values.append(norm_val)
             enriched = dict(sample)
             enriched["index"] = idx + 1
-            enriched["elapsed_periods"] = int(cum_periods)
-            enriched["value_float"] = float(val)
+            enriched["elapsed_periods"] = x_per
+            enriched["value_float"] = float(_to_decimal(sample["parsed_value"]))
             enriched["normalized_ns"] = decimal_to_plain_str(norm_val)
             enriched["normalized_float"] = float(norm_val)
             points.append(enriched)
 
-        n = len(norm_values)
         mean_dec = sum(norm_values, Decimal("0")) / Decimal(n)
         min_dec = min(norm_values)
         max_dec = max(norm_values)
         span_dec = max_dec - min_dec
         drift_total = norm_values[-1] - norm_values[0]
+        effective_period = period + applied_rate
+        ppm_offset = (applied_rate / period) * Decimal("1000000") if period > 0 else Decimal("0")
 
         if n > 1:
             variance = sum(((v - mean_dec) ** 2 for v in norm_values), Decimal("0")) / Decimal(n)
@@ -437,11 +482,16 @@ def compute_normalized_channel(
                 "count": n,
                 "dropped_pulses": dropped_pulses,
                 "drift_total_ns": decimal_to_plain_str(drift_total),
+                "raw_drift_total_ns": decimal_to_plain_str(raw_drift_total),
                 "span_ns": decimal_to_plain_str(span_dec),
                 "min_ns": decimal_to_plain_str(min_dec),
                 "max_ns": decimal_to_plain_str(max_dec),
                 "mean_ns": decimal_to_plain_str(mean_dec),
                 "std_ns": round(float(std_dec), 6),
                 "std_ns_exact": decimal_to_plain_str(std_dec),
+                "applied_rate_ns_per_period": decimal_to_plain_str(applied_rate),
+                "effective_period_ns": decimal_to_plain_str(effective_period),
+                "ppm_offset": decimal_to_plain_str(ppm_offset),
+                "auto_fit_rate": bool(auto_fit_rate),
             },
         }
